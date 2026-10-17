@@ -31,7 +31,6 @@ export function renderExpenseModal(
               data-category="${p.category}"
               data-payer="${p.paid_by_name}"
               data-split="${p.split_type}"
-              data-amount="${p.default_amount || 0}"
               class="px-2.5 py-1 rounded-xl bg-white border border-[#ded9ce] hover:border-[#52796f] text-[10.5px] font-bold text-[#2d312e] shadow-2xs active:scale-95 flex items-center gap-1 transition-all shrink-0 cursor-pointer"
             >
               <i data-lucide="${p.icon || 'receipt'}" class="w-3 h-3 text-[#52796f] shrink-0"></i>
@@ -223,7 +222,6 @@ export function renderExpenseModal(
                   data-category="${p.category}"
                   data-payer="${p.paid_by_name}"
                   data-split="${p.split_type}"
-                  data-amount="${p.default_amount || 0}"
                   class="px-2 py-0.5 rounded-lg bg-[#fbfaf8] border border-[#ded9ce] hover:bg-[#edf4ee] hover:border-[#52796f] text-[9.5px] font-bold text-[#4a504b] active:scale-95 flex items-center gap-1 transition-all shrink-0 cursor-pointer"
                 >
                   <i data-lucide="${p.icon || 'receipt'}" class="w-2.5 h-2.5 text-[#52796f] shrink-0"></i>

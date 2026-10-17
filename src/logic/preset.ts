@@ -55,14 +55,13 @@ export function getQuickPresets(
     return defaultPresets.slice(0, maxItems);
   }
 
-  // 2. 過去の支出からタイトルがあるものを集計
+  // 2. 過去の支出からタイトルがあるものを集計（金額は毎回異なるためプリセットには含めない）
   interface AggregatedItem {
     title: string;
     category: CategoryType;
     paid_by_name: string;
     split_type: SplitType;
     count: number;
-    lastAmount: number;
     lastDate: string;
   }
 
@@ -86,7 +85,6 @@ export function getQuickPresets(
       existing.count += 1;
       if (exp.expense_date >= existing.lastDate) {
         existing.lastDate = exp.expense_date;
-        existing.lastAmount = exp.amount;
       }
     } else {
       map.set(key, {
@@ -95,7 +93,6 @@ export function getQuickPresets(
         paid_by_name: paidBy,
         split_type: splitType,
         count: 1,
-        lastAmount: exp.amount,
         lastDate: exp.expense_date,
       });
     }
@@ -113,7 +110,6 @@ export function getQuickPresets(
     category: item.category,
     paid_by_name: item.paid_by_name,
     split_type: item.split_type,
-    default_amount: item.lastAmount,
     icon: CATEGORIES[item.category]?.icon || 'receipt',
     count: item.count,
   }));

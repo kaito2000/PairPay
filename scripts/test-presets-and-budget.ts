@@ -80,7 +80,7 @@ const presets = getQuickPresets(sampleExpenses, mockHousehold, 4);
 assert.strictEqual(presets.length, 4, '4件返されること');
 assert.strictEqual(presets[0].title, 'スーパー買い出し', '最も頻度の高い「スーパー買い出し」が1位であること');
 assert.strictEqual(presets[0].count, 2, '出現回数が2回と集計されていること');
-assert.strictEqual(presets[0].default_amount, 4800, '最新の日付の金額(4800)が保持されること');
+assert.strictEqual(presets[0].default_amount, undefined, '定番プリセットに金額は設定されないこと');
 
 // スターバックスの負担方法が保持されているか
 const sbux = presets.find((p) => p.title === 'スターバックス');

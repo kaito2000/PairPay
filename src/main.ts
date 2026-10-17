@@ -499,13 +499,12 @@ function attachEventListeners(
     if (e.target === modalOverlay) closeModal();
   });
 
-  // クイックプリセット反映処理
+  // クイックプリセット反映処理（金額は設定せず、メモ・カテゴリ・支払者・負担方法のみ反映）
   const applyPresetData = (data: {
     title: string;
     category: CategoryType;
     payer: string;
     split: SplitType;
-    amount?: number;
   }) => {
     const titleInput = document.getElementById('input-title') as HTMLInputElement;
     const inputCategory = document.getElementById('input-category') as HTMLInputElement;
@@ -562,11 +561,6 @@ function attachEventListeners(
           'split-btn py-1.5 px-0.5 rounded-lg text-[10px] font-bold transition-all text-[#8a857b] hover:text-[#2d312e] flex flex-col items-center justify-center cursor-pointer min-w-0';
       }
     });
-
-    if (data.amount && data.amount > 0) {
-      currentAmountStr = data.amount.toString();
-      updateAmountDisplay();
-    }
   };
 
   // メイン画面のクイックプリセットボタン (タップで即モーダル展開＆反映)
@@ -576,9 +570,8 @@ function attachEventListeners(
       const category = (btn.dataset.category || 'food') as CategoryType;
       const payer = btn.dataset.payer || household.user1_name;
       const split = (btn.dataset.split || 'ratio') as SplitType;
-      const amount = parseInt(btn.dataset.amount || '0', 10);
       openModal();
-      applyPresetData({ title, category, payer, split, amount });
+      applyPresetData({ title, category, payer, split });
     });
   });
 
@@ -589,8 +582,7 @@ function attachEventListeners(
       const category = (btn.dataset.category || 'food') as CategoryType;
       const payer = btn.dataset.payer || household.user1_name;
       const split = (btn.dataset.split || 'ratio') as SplitType;
-      const amount = parseInt(btn.dataset.amount || '0', 10);
-      applyPresetData({ title, category, payer, split, amount });
+      applyPresetData({ title, category, payer, split });
     });
   });
 
