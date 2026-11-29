@@ -48,27 +48,23 @@ alter table public.households enable row level security;
 alter table public.profiles enable row level security;
 alter table public.expenses enable row level security;
 
--- profiles ポリシー
+-- profiles ポリシー (本人の参照のみ。作成・世帯の紐付けは下の RPC 関数だけが行う)
 drop policy if exists "Allow all actions on profiles for authenticated users" on public.profiles;
-create policy "Allow all actions on profiles for authenticated users"
-on public.profiles for all
-using (auth.uid() = id)
-with check (auth.uid() = id);
+drop policy if exists "Allow select own profile" on public.profiles;
+create policy "Allow select own profile"
+on public.profiles for select
+using (auth.uid() = id);
 
--- households ポリシー (所属メンバー、または新規作成時の authenticated ユーザー)
+-- households ポリシー (所属メンバーのみ。作成は下の RPC 関数だけが行う)
 drop policy if exists "Allow select households for member or with join_code" on public.households;
 drop policy if exists "Allow select households for members" on public.households;
 create policy "Allow select households for members"
 on public.households for select
 using (
   id in (select household_id from public.profiles where id = auth.uid())
-  or auth.role() = 'authenticated'
 );
 
 drop policy if exists "Allow insert households for authenticated users" on public.households;
-create policy "Allow insert households for authenticated users"
-on public.households for insert
-with check (auth.role() = 'authenticated');
 
 drop policy if exists "Allow update households for members" on public.households;
 create policy "Allow update households for members"

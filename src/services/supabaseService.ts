@@ -170,7 +170,7 @@ export class SupabaseService {
         p_display_name: displayName,
       });
 
-      if (!rpcError && rpcData) {
+      if (!rpcError && rpcData?.id) {
         return rpcData as Household;
       }
     } catch (e) {

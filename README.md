@@ -45,6 +45,11 @@
 2. **テーブルの作成 (SQL実行)**:
    - Supabaseダッシュボードの左メニュー **「SQL Editor」** を開きます。
    - このリポジトリの [`supabase/schema.sql`](./supabase/schema.sql) の内容をすべてコピーして貼り付け、右下の **「RUN」** ボタンを押します。
+   - **以前にセットアップ済みの方へ（権限の修正）**: 世帯の外の利用者が世帯情報を読めたり参加できたりする不備を修正しました。適用の前に、まず SQL Editor で次を実行して結果を保存してください（差分 SQL は `households` と `profiles` のポリシーをすべて削除するため、この控えが元の状態の記録になります）:
+     `select tablename, policyname, cmd, roles, qual, with_check from pg_policies where schemaname='public' and tablename in ('households','profiles','expenses','settlement_logs','recurring_templates');`
+   - 結果を保存したら、同じ SQL Editor で [`supabase/dev12-rls.sql`](./supabase/dev12-rls.sql) を実行してください（戻す場合は [`supabase/dev12-rls-rollback.sql`](./supabase/dev12-rls-rollback.sql)）。「RPC 関数がありません」と表示された場合は、先に最新の `schema.sql` を実行してください。
+   - 招待コードは過去に他の利用者から読めた可能性があるため、適用後に再発行してください（`<世帯ID>` は自分の世帯の `id` に置き換えます。参加済みの端末には影響しません）:
+     `update public.households set join_code = upper(substring(replace(gen_random_uuid()::text, '-', '') from 1 for 6)) where id = '<世帯ID>';`
 3. **匿名認証の有効化**:
    - 左メニュー **「Authentication」>「Providers」** を開きます。
    - リスト内の **「Anonymous Sign-ins」** を見つけて **ON** にし、保存します。
@@ -107,6 +112,9 @@ npm run dev
 
 # 意地悪・計算負荷テストの実行
 npx tsx scripts/stress-test.ts
+
+# データベース権限 (RLS) のテスト (ローカルの PGlite で実行し、Supabase には接続しません)
+npm run test:rls
 
 # プロダクションビルド
 npm run build
