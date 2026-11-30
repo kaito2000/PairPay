@@ -157,7 +157,7 @@ const csv = generateExpensesCsv(mixedExpenses, testHousehold);
 
 // UTF-8 BOM の存在確認 (\uFEFF)
 assert(csv.startsWith('\uFEFF'), 'CSVはUTF-8 BOM (\uFEFF) で始まるべき');
-assert(csv.includes('日付,タイトル/メモ,金額,カテゴリ,立替者,負担方法,精算状況,登録日時'), 'ヘッダー行が含まれるべき');
+assert(csv.includes('日付,タイトル/メモ,タグ,金額,カテゴリ,立替者,負担方法,精算状況,登録日時'), 'ヘッダー行が含まれるべき');
 assert(csv.includes('花子の服'), '花子の服が含まれるべき');
 assert(csv.includes('太郎が全額') || csv.includes('花子が全額'), '個別負担ラベルが含まれるべき');
 

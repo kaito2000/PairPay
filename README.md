@@ -110,15 +110,21 @@ npm install
 # 開発サーバーの起動 (http://localhost:5173)
 npm run dev
 
-# 意地悪・計算負荷テストの実行
-npx tsx scripts/stress-test.ts
+# 型チェック (対象は src)
+npm run typecheck
 
-# データベース権限 (RLS) のテスト (ローカルの PGlite で実行し、Supabase には接続しません)
+# すべてのテスト (Node 22 を使用。Supabase などの外部には接続せず、環境変数も不要です)
+npm test
+
+# データベース権限 (RLS) のテストだけを実行 (ローカルの PGlite)
 npm run test:rls
 
 # プロダクションビルド
 npm run build
 ```
+
+PR を作ると、型チェック、テスト、ビルドが GitHub Actions で自動実行されます（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）。
+`tests/` には現在の挙動を固定するテストがあります。「不具合の固定」とコメントしたテストは望ましい仕様ではないため、挙動を直すときはテストも更新してください。
 
 ---
 
