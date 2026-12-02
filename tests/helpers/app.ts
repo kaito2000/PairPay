@@ -58,14 +58,39 @@ export const server = {
   calls: [] as string[], // 例: 'GET expenses', 'POST rpc/create_household_and_link_profile'
   /** 呼び出しごとの条件 (クエリ文字列) と送信内容 */
   requests: [] as { call: string; query: string; body: any }[],
-  household: HOUSEHOLD as Record<string, unknown>,
+  profile: { household_id: 'h1', display_name: '夫' } as { household_id: string | null; display_name: string } | null,
+  household: HOUSEHOLD as Record<string, unknown> | null,
   /** 文字列を入れると匿名認証が失敗し、その文言がエラーになる */
   authError: null as string | null,
   /** アプリが Realtime に登録した再読み込みのコールバック */
   onChange: null as null | (() => unknown),
   /** 特定の呼び出しだけを失敗させる。status を返すとその HTTP エラーになる */
   fail: (_call: string): number | undefined => undefined,
+  /** 特定の呼び出しに任意の Response を返す (または例外を投げる) */
+  customResponse: null as null | ((call: string) => Response | undefined),
+  /** 次に一致する 1 回の呼び出しを境界で止め、解放または失敗させるハンドルを返す */
+  hold(call: string) {
+    let resolve!: (res?: Response) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<Response | undefined>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    holds.push({ call, promise, resolve, reject });
+    return {
+      release: (response?: Response) => resolve(response),
+      fail: (err: unknown = new TypeError('fetch failed')) => reject(err),
+    };
+  },
 };
+
+type HoldEntry = {
+  call: string;
+  promise: Promise<Response | undefined>;
+  resolve: (res?: Response) => void;
+  reject: (err: unknown) => void;
+};
+let holds: HoldEntry[] = [];
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -82,13 +107,24 @@ define('fetch', async (input: any, init?: any) => {
 
   if (server.mode === 'down') throw new TypeError('fetch failed');
   if (server.mode === 'hang') return new Promise<Response>(() => {});
+  const holdIdx = holds.findIndex((h) => h.call === call);
+  if (holdIdx !== -1) {
+    const [entry] = holds.splice(holdIdx, 1);
+    const heldResponse = await entry.promise;
+    if (heldResponse) return heldResponse;
+  }
+  const custom = server.customResponse?.(call);
+  if (custom) return custom;
   const status = server.fail(call);
   if (status) return json({ message: 'boom' }, status);
 
   if (table === 'rpc/create_household_and_link_profile') return json({ ...HOUSEHOLD, id: 'h-new', name: body.p_name });
   if (method === 'GET') {
-    if (table === 'profiles') return json([{ household_id: 'h1', display_name: '夫' }]);
-    if (table === 'households') return json(server.household);
+    if (table === 'profiles') return json(server.profile ? [server.profile] : []);
+    if (table === 'households') {
+      if (!server.household) return json({ code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned' }, 406);
+      return json(server.household);
+    }
     if (table === 'expenses') return json(server.expenses);
     if (table === 'settlement_logs') return json(server.logs);
     if (table === 'recurring_templates') return json(server.recurring);
@@ -108,6 +144,9 @@ SupabaseService.ensureAuth = async () =>
 SupabaseService.subscribeToChanges = (onChanged) => {
   server.onChange = onChanged;
 };
+SupabaseService.unsubscribe = () => {
+  server.onChange = null;
+};
 
 export const useCloud = () =>
   localStorage.setItem(KEYS.config, JSON.stringify({ url: 'http://pairpay.invalid', anonKey: 'test-key' }));
@@ -119,11 +158,14 @@ console.log = console.warn = console.error = () => {};
 export function reset() {
   mock.timers.reset();
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: NOW });
+  for (const h of holds) h.resolve();
+  holds = [];
   localStorage.clear();
   clearSupabaseConfig();
   Object.assign(server, {
-    mode: 'ok', expenses: [], logs: [], recurring: [], calls: [], requests: [], household: HOUSEHOLD,
-    authError: null, onChange: null, fail: () => undefined,
+    mode: 'ok', expenses: [], logs: [], recurring: [], calls: [], requests: [],
+    profile: { household_id: 'h1', display_name: '夫' }, household: HOUSEHOLD,
+    authError: null, onChange: null, fail: () => undefined, customResponse: null,
   });
 }
 
