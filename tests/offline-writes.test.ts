@@ -1250,3 +1250,50 @@ test('repro_m1_stale_log_save_does_not_overwrite_failed_unsettle_log_delete', as
   assert.deepEqual(queued(), ['delete_settlement_log_by_month']);
 });
 
+test('unsent_create_in_settled_month_is_sent_as_settled', async () => {
+  const app = await bootOffline();
+  await app.addExpense('未送信の支出');
+  assert.deepEqual(queued(), ['create_expense']);
+
+  await app.click('#btn-settle-all');
+  server.requests = [];
+  await app.setOnline(true);
+
+  const post = server.requests.find((r) => r.call === 'POST expenses');
+  assert.ok(post, 'POST expenses が送られている');
+  assert.equal(post.body.is_settled, true);
+});
+
+test('unsent_create_in_online_settled_month_is_sent_as_settled', async () => {
+  const app = await bootOffline();
+  await app.addExpense('再送失敗後の支出');
+  assert.deepEqual(queued(), ['create_expense']);
+
+  server.fail = (call) => (call === 'POST expenses' ? 500 : undefined);
+  await app.setOnline(true);
+  assert.deepEqual(queued(), ['create_expense']);
+
+  await app.click('#btn-settle-all');
+  server.fail = () => undefined;
+  server.requests = [];
+  await app.setOnline(true);
+
+  const post = server.requests.find((r) => r.call === 'POST expenses');
+  assert.ok(post, 'POST expenses が送られている');
+  assert.equal(post.body.is_settled, true);
+});
+
+test('unsent_create_settled_then_unsettled_is_sent_as_unsettled', async () => {
+  const app = await bootOffline();
+  await app.addExpense('精算後に取消する支出');
+
+  await app.click('#btn-settle-all');
+  await app.click('#btn-settle-all');
+  server.requests = [];
+  await app.setOnline(true);
+
+  const post = server.requests.find((r) => r.call === 'POST expenses');
+  assert.ok(post, 'POST expenses が送られている');
+  assert.equal(post.body.is_settled, false);
+});
+

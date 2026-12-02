@@ -127,12 +127,12 @@ export class SyncQueueService {
     return true;
   }
 
-  /** 精算・取消の後で、未送信の編集が精算状態を戻さないようにする */
+  /** 精算・取消の後で、未送信の追加・編集が精算状態を戻さないようにする */
   static setPendingSettled(householdId: string, yearMonth: string, isSettled: boolean): void {
     const queue = this.getQueue();
     const targets = queue.filter(
       (i) =>
-        i.action === 'update_expense' &&
+        (i.action === 'update_expense' || i.action === 'create_expense') &&
         i.payload.household_id === householdId &&
         String(i.payload.expense_date).startsWith(yearMonth)
     );
