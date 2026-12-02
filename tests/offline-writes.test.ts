@@ -183,18 +183,18 @@ test('settlement_log_delete_is_local_only', async () => {
   assert.deepEqual(restarted.values('data-delete-log-id'), ['log1']);
 });
 
-// 不具合の固定: 起動時に接続できなかったあとの記録は、接続が戻ってもクラウドに送られない
-test('add_after_failed_load_is_not_queued', async () => {
+// 起動時に接続できなかったあとも、online 復帰で再接続し、以後の記録がクラウドに送られる
+test('add_after_failed_load_reconnects_on_online', async () => {
   server.mode = 'down';
   const app = await boot();
   server.mode = 'ok';
   server.calls = [];
-  await app.addExpense('失敗後の記録');
   await app.setOnline(true);
+  await app.addExpense('回復後の記録');
 
-  assert.deepEqual(server.calls, []);
+  assert.ok(server.calls.includes('POST expenses'));
   assert.deepEqual(queued(), []);
-  assert.ok(localTitles().includes('失敗後の記録'));
+  assert.ok(server.requests.some((r) => r.call === 'POST expenses' && r.body?.title === '回復後の記録'));
 });
 
 // ---------------------------------------------------------------------------
