@@ -75,6 +75,8 @@ let selectedYearMonth: string = getCurrentYearMonth();
 let showAllExpenses = true;
 let selectedTag: string | null = null;
 let isCloudSyncActive = false;
+let cloudSyncGen = 0;
+let loadSeq = 0;
 let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
 // 再送で作成した支出の「端末内の id → サーバーの id」。画面に端末内の id が残っている間に使う
@@ -159,72 +161,107 @@ function showToast(message: string, type: 'success' | 'info' | 'error' = 'succes
   }, 2500);
 }
 
+// ローカル状態へ戻す（クラウド同期・Realtime購読を解除し、端末保存データを読み直す）
+function resetToLocalState() {
+  cloudSyncGen++;
+  SupabaseService.unsubscribe();
+  isCloudSyncActive = false;
+  household = LocalStorageService.getHousehold();
+  expenses = LocalStorageService.getExpenses();
+  settlementLogs = LocalStorageService.getSettlementLogs();
+  recurringTemplates = LocalStorageService.getRecurringTemplates();
+}
+
 // データのロード（クラウドまたはローカル）
-async function loadData(): Promise<{ success: boolean; errorMsg?: string }> {
+async function loadData(): Promise<{ success: boolean; errorMsg?: string; stale?: boolean }> {
+  const seq = ++loadSeq;
+  const isStale = () => seq !== loadSeq;
   const config = getSupabaseConfig();
   if (config) {
     try {
       const { userId, errorMsg } = await SupabaseService.ensureAuth();
+      if (isStale()) return { success: false, stale: true };
       if (!userId) {
+        resetToLocalState();
         return { success: false, errorMsg: errorMsg || '認証に失敗しました' };
       }
 
-      let cloudHousehold = await SupabaseService.getHousehold();
-      if (!cloudHousehold) {
-        // 世帯がまだない場合は初期作成
+      const householdResult = await SupabaseService.getHouseholdStatus();
+      if (isStale()) return { success: false, stale: true };
+      if (householdResult.status === 'error') {
+        resetToLocalState();
+        return { success: false, errorMsg: '世帯情報の取得に失敗しました。再読み込みして再試行してください' };
+      }
+
+      let cloudHousehold: Household | null = null;
+      if (householdResult.status === 'found') {
+        cloudHousehold = householdResult.household;
+      } else {
+        if (isStale()) return { success: false, stale: true };
         cloudHousehold = await SupabaseService.createHousehold(
           household.name,
           household.user1_name,
           household.user2_name
         );
+        if (isStale()) return { success: false, stale: true };
       }
 
       if (cloudHousehold) {
-        household = cloudHousehold;
-        expenses = await SupabaseService.getExpenses();
+        const cloudExpenses = await SupabaseService.getExpenses();
+        if (isStale()) return { success: false, stale: true };
 
         // 精算ログ & 固定費テンプレートのロード
         const cloudLogs = await SupabaseService.getSettlementLogs();
-        if (cloudLogs && cloudLogs.length > 0) {
-          settlementLogs = cloudLogs;
-        } else {
-          settlementLogs = LocalStorageService.getSettlementLogs();
-        }
+        if (isStale()) return { success: false, stale: true };
 
         const cloudRecurring = await SupabaseService.getRecurringTemplates();
-        if (cloudRecurring && cloudRecurring.length > 0) {
-          recurringTemplates = cloudRecurring;
-        } else {
-          recurringTemplates = LocalStorageService.getRecurringTemplates();
-        }
+        if (isStale()) return { success: false, stale: true };
 
+        const nextLogs =
+          cloudLogs && cloudLogs.length > 0
+            ? cloudLogs
+            : LocalStorageService.getSettlementLogs();
+        const nextRecurring =
+          cloudRecurring && cloudRecurring.length > 0
+            ? cloudRecurring
+            : LocalStorageService.getRecurringTemplates();
+
+        household = cloudHousehold;
+        expenses = cloudExpenses;
+        settlementLogs = nextLogs;
+        recurringTemplates = nextRecurring;
         isCloudSyncActive = true;
+        const syncGen = ++cloudSyncGen;
 
         // リアルタイム変更購読の開始
         SupabaseService.subscribeToChanges(async () => {
+          if (!isCloudSyncActive || syncGen !== cloudSyncGen) return;
           const updatedHousehold = await SupabaseService.getHousehold();
-          if (updatedHousehold) household = updatedHousehold;
-          expenses = await SupabaseService.getExpenses();
+          if (!isCloudSyncActive || syncGen !== cloudSyncGen) return;
+          const updatedExpenses = await SupabaseService.getExpenses();
+          if (!isCloudSyncActive || syncGen !== cloudSyncGen) return;
           const updatedLogs = await SupabaseService.getSettlementLogs();
+          if (!isCloudSyncActive || syncGen !== cloudSyncGen) return;
+          if (updatedHousehold) household = updatedHousehold;
+          expenses = updatedExpenses;
           if (updatedLogs && updatedLogs.length > 0) settlementLogs = updatedLogs;
           renderApp();
         });
         return { success: true };
       } else {
+        resetToLocalState();
         return { success: false, errorMsg: 'テーブルが見つかりません。SQL Editorで schema.sql を実行してください。' };
       }
     } catch (e: any) {
+      if (isStale()) return { success: false, stale: true };
+      resetToLocalState();
       console.warn('Cloud sync load failed, falling back to local', e);
       return { success: false, errorMsg: e?.message || '接続エラーが発生しました' };
     }
   }
 
   // フォールバック: ローカルストレージ
-  isCloudSyncActive = false;
-  household = LocalStorageService.getHousehold();
-  expenses = LocalStorageService.getExpenses();
-  settlementLogs = LocalStorageService.getSettlementLogs();
-  recurringTemplates = LocalStorageService.getRecurringTemplates();
+  resetToLocalState();
   return { success: true };
 }
 
@@ -1297,21 +1334,29 @@ function attachEventListeners(
     e.preventDefault();
     const urlInput = document.getElementById('supabase-url') as HTMLInputElement;
     const keyInput = document.getElementById('supabase-anon-key') as HTMLInputElement;
+    const submitBtn = formSupabase.querySelector('button[type="submit"]') as HTMLButtonElement | null;
 
     const url = urlInput.value.trim().replace(/\/+$/, '');
     const anonKey = keyInput.value.trim();
 
+    if (submitBtn) submitBtn.disabled = true;
     saveSupabaseConfig({ url, anonKey });
     showToast('Supabase接続をテスト中...', 'info');
 
-    const result = await loadData();
-    renderApp();
+    let result: Awaited<ReturnType<typeof loadData>> | undefined;
+    try {
+      result = await loadData();
+      if (result.stale) return;
+      renderApp();
 
-    if (result.success && isCloudSyncActive) {
-      settingsModalOverlay?.classList.add('hidden');
-      showToast('Supabaseクラウド同期が有効になりました！🟢');
-    } else {
-      showToast(result.errorMsg || '接続に失敗しました。URLとキーを確認してください', 'error');
+      if (result.success && isCloudSyncActive) {
+        settingsModalOverlay?.classList.add('hidden');
+        showToast('Supabaseクラウド同期が有効になりました！🟢');
+      } else {
+        showToast(result.errorMsg || '接続に失敗しました。URLとキーを確認してください', 'error');
+      }
+    } finally {
+      if (submitBtn && !result?.stale) submitBtn.disabled = false;
     }
   });
 
@@ -1706,7 +1751,8 @@ window.addEventListener('offline', () => {
 
 // アプリケーション初期化
 document.addEventListener('DOMContentLoaded', async () => {
-  await loadData();
+  const result = await loadData();
+  if (result.stale) return;
   await flushSyncQueue();
   renderApp();
 });

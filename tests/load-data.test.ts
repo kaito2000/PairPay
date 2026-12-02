@@ -3,6 +3,7 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { boot, expense, HOUSEHOLD, KEYS, MONTH, reset, server, settle, stored, useCloud } from './helpers/app.ts';
+import { SupabaseService } from '../src/services/supabaseService.ts';
 import { SyncQueueService as Queue } from '../src/services/syncQueue.ts';
 
 beforeEach(reset);
@@ -52,7 +53,7 @@ test('load_empty_cloud_lists_fall_back_to_local', async () => {
   assert.deepEqual(app.values('data-delete-recurring-id'), ['local-rec']);
 });
 
-// 不具合の固定: 起動時に接続できないと、世帯の作成を試みたあとローカル表示になる。
+// 起動時に接続できないと、世帯を作らずローカル表示になる。
 // これは認証済みの場合 (保存されたセッションが有効) の挙動。認証に失敗する場合は auth_failure_* を参照
 test('load_network_down_falls_back_to_local', async () => {
   useCloud();
@@ -61,37 +62,42 @@ test('load_network_down_falls_back_to_local', async () => {
   const app = await boot();
   assert.deepEqual(app.shownIds(), ['local-1']);
   assert.match(app.html(), /ローカル\s*</);
-  assert.equal(creates(), 1);
+  assert.equal(creates(), 0);
 });
 
-// 不具合の固定: 取得の HTTP エラーを「世帯がない」とみなし、世帯の作成 (RPC と insert) を呼ぶ
-test('load_http_error_attempts_household_creation', async () => {
+// 取得の HTTP エラーでは世帯を作らず、ローカル表示になる
+test('load_http_error_does_not_create_household', async () => {
   useCloud();
   seedLocal();
   server.fail = () => 500;
   const app = await boot();
-  assert.equal(creates(), 1);
-  assert.ok(server.calls.includes('POST households'));
+  assert.equal(creates(), 0);
+  assert.ok(!server.calls.includes('POST households'));
+  assert.match(app.html(), /ローカル\s*</);
   assert.deepEqual(app.shownIds(), ['local-1']);
 });
 
-// 不具合の固定: 一時的な取得エラーのあと作成が成功すると、新しい世帯に切り替わる
-test('load_transient_profile_error_switches_household', async () => {
+// 一時的な取得エラーでは新しい世帯を作らず、再試行 (再起動) で元の世帯が見える
+test('load_transient_profile_error_recovers_household', async () => {
   useCloud();
+  seedLocal();
+  server.expenses = [expense('c1', '元の世帯の記録')];
   let failed = false;
   server.fail = (call) => {
     if (call !== 'GET profiles' || failed) return undefined;
     failed = true;
     return 500;
   };
-  const app = await boot();
-  assert.equal(creates(), 1, '所属世帯があるのに新規作成する');
-  assert.match(app.html(), /クラウド同期中/);
+  const first = await boot();
+  assert.equal(creates(), 0, '取得エラー時は世帯を作らない');
+  assert.match(first.html(), /ローカル\s*</);
+  assert.deepEqual(first.shownIds(), ['local-1']);
 
-  // 以後の記録は新しい世帯の ID で送られる
-  await app.setOnline(false);
-  await app.addExpense('切り替え後');
-  assert.equal(Queue.getQueue()[0].payload.household_id, 'h-new');
+  // 再読み込みでエラーが解消すれば、元の世帯のままクラウド同期に復帰する
+  const second = await boot();
+  assert.equal(creates(), 0);
+  assert.match(second.html(), /クラウド同期中/);
+  assert.deepEqual(second.shownIds(), ['c1']);
 });
 
 // 不具合の固定: 支出の取得に失敗しても、0件と同じ表示になる (エラーを出さない)
@@ -231,4 +237,433 @@ test('realtime_change_reloads_expenses_household_and_logs', async () => {
   await notify();
   assert.match(app.html(), /パパ/);
   assert.doesNotMatch(app.html(), /取得されない名前/);
+});
+
+test('load_unaffiliated_user_creates_household', async () => {
+  useCloud();
+  server.profile = null;
+  const app = await boot();
+  assert.equal(creates(), 1);
+  assert.match(app.html(), /クラウド同期中/);
+});
+
+test('load_unaffiliated_null_household_id_creates_household', async () => {
+  useCloud();
+  server.profile = { household_id: null, display_name: '夫' };
+  const app = await boot();
+  assert.equal(creates(), 1);
+  assert.match(app.html(), /クラウド同期中/);
+});
+
+test('load_auth_expired_401_does_not_create_household', async () => {
+  useCloud();
+  seedLocal();
+  server.fail = () => 401;
+  const app = await boot();
+  assert.equal(creates(), 0);
+  assert.match(app.html(), /ローカル\s*</);
+  assert.deepEqual(app.shownIds(), ['local-1']);
+});
+
+test('load_missing_household_row_does_not_create_household', async () => {
+  useCloud();
+  seedLocal();
+  server.household = null;
+  const app = await boot();
+  assert.equal(creates(), 0);
+  assert.match(app.html(), /ローカル\s*</);
+  assert.deepEqual(app.shownIds(), ['local-1']);
+});
+
+test('connect_form_error_does_not_create_household', async () => {
+  seedLocal();
+  const app = await boot();
+  server.fail = (call) => (call === 'GET profiles' ? 500 : undefined);
+  app.$('#supabase-url').value = 'http://pairpay.invalid';
+  app.$('#supabase-anon-key').value = 'test-key';
+  await app.submit('#form-supabase-config');
+
+  assert.equal(creates(), 0);
+  assert.match(app.html(), /ローカル\s*</);
+  assert.deepEqual(app.shownIds(), ['local-1']);
+  assert.ok(app.toasts.some((t) => t.includes('エラー') || t.includes('失敗')), app.toasts.join());
+});
+
+test('offline_boot_keeps_local_expenses_and_queue', async () => {
+  useCloud();
+  seedLocal();
+  Queue.enqueue('create_expense', { household_id: 'h1', title: '未送信' });
+  server.mode = 'down';
+  const app = await boot({ online: false });
+  assert.equal(creates(), 0);
+  assert.match(app.html(), /オフライン \(未同期1件\)/);
+  assert.deepEqual(app.shownIds(), ['local-1']);
+  assert.deepEqual(stored(KEYS.expenses), [localExpense]);
+  assert.deepEqual(queued(), ['create_expense']);
+});
+
+test('syncing_connect_form_error_resets_to_local_and_unsubscribes', async () => {
+  useCloud();
+  seedLocal();
+  const localHousehold = {
+    id: 'local-household-1', name: '端末の家', join_code: 'LOCAL1',
+    user1_name: '夫', user2_name: '妻', ratio_user1: 70, ratio_user2: 30, created_at: '2026-01-01T00:00:00Z',
+  };
+  localStorage.setItem(KEYS.household, JSON.stringify(localHousehold));
+  localStorage.setItem(KEYS.logs, JSON.stringify([{ id: 'local-log', year_month: MONTH, amount: 1, total_amount: 2 }]));
+  localStorage.setItem(KEYS.recurring, JSON.stringify([
+    { id: 'local-rec', title: '家賃', amount: 1, category: 'utility', paid_by_name: '夫', split_type: 'ratio', day_of_month: 1 },
+  ]));
+
+  server.expenses = [expense('c1', 'クラウドの記録')];
+  server.logs = [{ id: 'cloud-log', year_month: MONTH, amount: 5, total_amount: 10 }];
+  const app = await boot();
+  assert.match(app.html(), /クラウド同期中/);
+  assert.ok(server.onChange, 'Realtime を購読している');
+
+  Queue.enqueue('create_expense', { household_id: 'h1', title: '未送信' });
+  server.fail = (call) => (call === 'GET profiles' ? 500 : undefined);
+  app.$('#supabase-url').value = 'http://pairpay.invalid';
+  app.$('#supabase-anon-key').value = 'test-key';
+  await app.submit('#form-supabase-config');
+
+  assert.equal(creates(), 0);
+  assert.equal(server.onChange, null, 'Realtime の購読を解除する');
+  assert.doesNotMatch(app.html(), /クラウド同期中/);
+  assert.match(app.html(), /同期待機中 \(1件\)/);
+  assert.deepEqual(app.shownIds(), ['local-1']);
+  assert.deepEqual(app.values('data-delete-log-id'), ['local-log']);
+  assert.deepEqual(app.values('data-delete-recurring-id'), ['local-rec']);
+
+  // 設定保存してもローカルの世帯 (70/30・端末の家) がクラウドの世帯 h1 で上書きされない
+  await app.submit('#form-settings');
+  assert.equal(stored(KEYS.household).id, 'local-household-1');
+  assert.equal(stored(KEYS.household).name, '端末の家');
+  assert.equal(stored(KEYS.household).ratio_user1, 70);
+
+  // 追加した支出はローカル世帯の household_id で保存され、既存キューも壊れない
+  await app.addExpense('失敗後ローカル');
+  const added = stored(KEYS.expenses).find((e: any) => e.title === '失敗後ローカル');
+  assert.equal(added?.household_id, 'local-household-1');
+  assert.deepEqual(queued(), ['create_expense']);
+});
+
+test('load_expenses_exception_resets_household_to_local', async () => {
+  useCloud();
+  seedLocal();
+  localStorage.setItem(KEYS.household, JSON.stringify({
+    id: 'local-household-1', name: '端末の家', join_code: 'LOCAL1',
+    user1_name: '夫', user2_name: '妻', ratio_user1: 70, ratio_user2: 30, created_at: '2026-01-01T00:00:00Z',
+  }));
+  const origGetExpenses = SupabaseService.getExpenses;
+  SupabaseService.getExpenses = async () => { throw new Error('expenses boom'); };
+  try {
+    const app = await boot();
+    assert.match(app.html(), /ローカル\s*</);
+    assert.deepEqual(app.shownIds(), ['local-1']);
+    await app.addExpense('例外後ローカル');
+    const added = stored(KEYS.expenses).find((e: any) => e.title === '例外後ローカル');
+    assert.equal(added?.household_id, 'local-household-1');
+  } finally {
+    SupabaseService.getExpenses = origGetExpenses;
+  }
+});
+
+test('load_profile_404_empty200_and_malformed_do_not_create_household', async () => {
+  const cases = [
+    () => new Response('', { status: 404 }),
+    () => new Response('', { status: 200 }),
+    () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    () => new Response('[{}]', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+  ];
+  for (const makeResponse of cases) {
+    reset();
+    useCloud();
+    seedLocal();
+    server.customResponse = (call) => (call === 'GET profiles' ? makeResponse() : undefined);
+    const app = await boot();
+    assert.equal(creates(), 0);
+    assert.match(app.html(), /ローカル\s*</);
+    assert.deepEqual(app.shownIds(), ['local-1']);
+  }
+});
+
+test('realtime_stale_reload_after_reconnect_failure_does_not_overwrite_local', async () => {
+  useCloud();
+  seedLocal();
+  const localHousehold = {
+    id: 'local-household-1', name: '端末の家', join_code: 'LOCAL1',
+    user1_name: '夫', user2_name: '妻', ratio_user1: 70, ratio_user2: 30, created_at: '2026-01-01T00:00:00Z',
+  };
+  localStorage.setItem(KEYS.household, JSON.stringify(localHousehold));
+  localStorage.setItem(KEYS.logs, JSON.stringify([{ id: 'local-log', year_month: MONTH, amount: 1, total_amount: 2 }]));
+  localStorage.setItem(KEYS.recurring, JSON.stringify([
+    { id: 'local-rec', title: '家賃', amount: 1, category: 'utility', paid_by_name: '夫', split_type: 'ratio', day_of_month: 1 },
+  ]));
+
+  server.expenses = [expense('c1', 'クラウドの記録')];
+  server.logs = [{ id: 'cloud-log', year_month: MONTH, amount: 5, total_amount: 10 }];
+  const app = await boot();
+  assert.match(app.html(), /クラウド同期中/);
+  assert.ok(server.onChange, 'Realtime を購読している');
+
+  let releaseStaleFetch!: () => void;
+  const staleGate = new Promise<void>((resolve) => {
+    releaseStaleFetch = resolve;
+  });
+  const origGetHousehold = SupabaseService.getHousehold.bind(SupabaseService);
+  let blockOnce = true;
+  SupabaseService.getHousehold = async () => {
+    const res = await origGetHousehold();
+    if (blockOnce) {
+      blockOnce = false;
+      await staleGate;
+    }
+    return res;
+  };
+
+  try {
+    // 同期中に Realtime 再読み込みを開始し、世帯取得で止める
+    const staleReloadDone = Promise.resolve(server.onChange());
+    await settle();
+
+    // 止まっている間に接続設定を保存して失敗させ、ローカルへ戻す
+    server.fail = (call) => (call === 'GET profiles' ? 500 : undefined);
+    app.$('#supabase-url').value = 'http://pairpay.invalid';
+    app.$('#supabase-anon-key').value = 'test-key';
+    await app.submit('#form-supabase-config');
+    assert.doesNotMatch(app.html(), /クラウド同期中/);
+
+    // 止めていた Realtime の取得を解放して完了させる
+    releaseStaleFetch();
+    await staleReloadDone;
+    await settle();
+
+    // household・支出・固定費・精算ログがローカルのままであること
+    assert.doesNotMatch(app.html(), /クラウド同期中/);
+    assert.deepEqual(app.shownIds(), ['local-1']);
+    assert.deepEqual(app.values('data-delete-log-id'), ['local-log']);
+    assert.deepEqual(app.values('data-delete-recurring-id'), ['local-rec']);
+
+    // 設定保存してもローカルの世帯 (70/30・端末の家) が h1 で上書きされないこと
+    await app.submit('#form-settings');
+    assert.equal(stored(KEYS.household).id, 'local-household-1');
+    assert.equal(stored(KEYS.household).name, '端末の家');
+    assert.equal(stored(KEYS.household).ratio_user1, 70);
+  } finally {
+    releaseStaleFetch();
+    SupabaseService.getHousehold = origGetHousehold;
+  }
+});
+
+test('realtime_stale_reload_from_previous_generation_does_not_overwrite_after_reconnect_success', async () => {
+  useCloud();
+  server.expenses = [expense('c1', '古い記録')];
+  server.logs = [{ id: 'old-log', year_month: MONTH, amount: 1, total_amount: 2 }];
+  const app = await boot();
+  assert.ok(server.onChange, 'Realtime を購読している');
+
+  let releaseStaleFetch!: () => void;
+  const staleGate = new Promise<void>((resolve) => {
+    releaseStaleFetch = resolve;
+  });
+  const origGetHousehold = SupabaseService.getHousehold.bind(SupabaseService);
+  let blockOnce = true;
+  SupabaseService.getHousehold = async () => {
+    const res = await origGetHousehold();
+    if (blockOnce) {
+      blockOnce = false;
+      await staleGate;
+    }
+    return res;
+  };
+
+  try {
+    // 旧世代の Realtime 再読み込みを開始して世帯取得で止める（この時点では h1 が返る）
+    const staleReloadDone = Promise.resolve(server.onChange());
+    await settle();
+
+    // 失敗を挟んでから新しい世帯 h2 で再接続を成功させる
+    server.fail = (call) => (call === 'GET profiles' ? 500 : undefined);
+    app.$('#supabase-url').value = 'http://pairpay.invalid';
+    app.$('#supabase-anon-key').value = 'test-key';
+    await app.submit('#form-supabase-config');
+    assert.doesNotMatch(app.html(), /クラウド同期中/);
+
+    server.fail = () => undefined;
+    server.profile = { household_id: 'h2', display_name: '新夫' };
+    server.household = {
+      ...HOUSEHOLD,
+      id: 'h2',
+      name: '新しい家',
+      user1_name: '新夫',
+      ratio_user1: 60,
+      ratio_user2: 40,
+    };
+    server.expenses = [expense('c2', '新しい記録', { household_id: 'h2' })];
+    server.logs = [{ id: 'new-log', year_month: MONTH, amount: 9, total_amount: 18 }];
+    await app.submit('#form-supabase-config');
+    assert.match(app.html(), /クラウド同期中/);
+    assert.match(app.html(), /新夫/);
+
+    // 旧世代の遅れた Realtime 結果を解放しても、新しい世帯・支出・精算ログが上書きされないこと
+    releaseStaleFetch();
+    await staleReloadDone;
+    await settle();
+
+    assert.match(app.html(), /新夫/);
+    assert.doesNotMatch(app.html(), />夫</);
+    assert.deepEqual(app.shownIds(), ['c2']);
+    assert.deepEqual(app.values('data-delete-log-id'), ['new-log']);
+  } finally {
+    releaseStaleFetch();
+    SupabaseService.getHousehold = origGetHousehold;
+  }
+});
+
+const seedLocalFull = () => {
+  seedLocal();
+  localStorage.setItem(KEYS.household, JSON.stringify({
+    id: 'local-household-1', name: '端末の家', join_code: 'LOCAL1',
+    user1_name: '夫', user2_name: '妻', ratio_user1: 70, ratio_user2: 30, created_at: '2026-01-01T00:00:00Z',
+  }));
+  localStorage.setItem(KEYS.logs, JSON.stringify([{ id: 'local-log', year_month: MONTH, amount: 1, total_amount: 2 }]));
+  localStorage.setItem(KEYS.recurring, JSON.stringify([
+    { id: 'local-rec', title: '家賃', amount: 1, category: 'utility', paid_by_name: '夫', split_type: 'ratio', day_of_month: 1 },
+  ]));
+};
+
+test('load_double_submit_old_success_after_new_failure_stays_local', async () => {
+  for (const pauseAt of ['GET expenses', 'GET settlement_logs', 'GET recurring_templates'] as const) {
+    reset();
+    seedLocalFull();
+    server.expenses = [expense('c1', 'クラウドの記録')];
+    server.logs = [{ id: 'cloud-log', year_month: MONTH, amount: 5, total_amount: 10 }];
+    server.recurring = [{ id: 'cloud-rec', title: '水道', amount: 2000, category: 'utility', paid_by_name: '夫', split_type: 'ratio', day_of_month: 5 }];
+
+    const app = await boot();
+    app.$('#supabase-url').value = 'http://pairpay.invalid';
+    app.$('#supabase-anon-key').value = 'test-key';
+
+    const held = server.hold(pauseAt);
+    await app.submit('#form-supabase-config');
+    assert.ok(server.calls.includes(pauseAt), `${pauseAt} で停止している`);
+    assert.equal(app.$('#form-supabase-config button[type="submit"]').disabled, true, '処理中は保存ボタンを無効にする');
+
+    // 新しい送信を 500 で失敗させ、ローカルへ戻す
+    server.fail = (call) => (call === 'GET profiles' ? 500 : undefined);
+    await app.submit('#form-supabase-config');
+    assert.equal(app.$('#form-supabase-config button[type="submit"]').disabled, false);
+    assert.doesNotMatch(app.html(), /クラウド同期中/);
+
+    app.$('#form-supabase-config').setAttribute('data-test-marker', 'keep');
+    const toastsBefore = app.toasts.length;
+
+    // 止めていた古い送信を成功で解放しても、状態・画面・トーストに触れないこと
+    server.fail = () => undefined;
+    held.release();
+    await settle();
+
+    assert.equal(app.toasts.length, toastsBefore, `${pauseAt}: 古い結果ではトーストを出さない`);
+    assert.equal(app.$('#form-supabase-config').getAttribute('data-test-marker'), 'keep', `${pauseAt}: 古い結果では再描画しない`);
+    assert.doesNotMatch(app.html(), /クラウド同期中/);
+    assert.equal(server.onChange, null);
+    assert.deepEqual(app.shownIds(), ['local-1']);
+    assert.deepEqual(app.values('data-delete-log-id'), ['local-log']);
+    assert.deepEqual(app.values('data-delete-recurring-id'), ['local-rec']);
+
+    // オフライン支出追加で同期キューに local-household-1 が積まれないこと
+    await app.setOnline(false);
+    await app.addExpense('混在防止');
+    const added = stored(KEYS.expenses).find((e: any) => e.title === '混在防止');
+    assert.equal(added?.household_id, 'local-household-1');
+    assert.deepEqual(queued(), []);
+
+    // 設定保存でもローカル世帯 (70/30・端末の家) が維持されること
+    await app.submit('#form-settings');
+    assert.equal(stored(KEYS.household).id, 'local-household-1');
+    assert.equal(stored(KEYS.household).ratio_user1, 70);
+  }
+});
+
+test('load_double_submit_old_failure_after_new_success_preserves_new_connection', async () => {
+  const cases = [
+    {
+      pauseAt: 'GET expenses' as const,
+      failHeld: (held: ReturnType<typeof server.hold>) => held.fail(new TypeError('fetch failed')),
+    },
+    {
+      pauseAt: 'GET households' as const,
+      failHeld: (held: ReturnType<typeof server.hold>) =>
+        held.release(new Response(JSON.stringify({ message: 'boom' }), { status: 500, headers: { 'Content-Type': 'application/json' } })),
+    },
+  ];
+
+  for (const { pauseAt, failHeld } of cases) {
+    reset();
+    seedLocalFull();
+    const app = await boot();
+    app.$('#supabase-url').value = 'http://pairpay.invalid';
+    app.$('#supabase-anon-key').value = 'test-key';
+
+    const held = server.hold(pauseAt);
+    await app.submit('#form-supabase-config');
+    assert.ok(server.calls.includes(pauseAt), `${pauseAt} で停止している`);
+    assert.equal(app.$('#form-supabase-config button[type="submit"]').disabled, true);
+
+    // 新しい接続を h2 で成功させる
+    server.profile = { household_id: 'h2', display_name: '新夫' };
+    server.household = {
+      ...HOUSEHOLD,
+      id: 'h2',
+      name: '新しい家',
+      user1_name: '新夫',
+      ratio_user1: 60,
+      ratio_user2: 40,
+    };
+    server.expenses = [expense('c2', '新しい記録', { household_id: 'h2' })];
+    server.logs = [{ id: 'new-log', year_month: MONTH, amount: 9, total_amount: 18 }];
+    await app.submit('#form-supabase-config');
+    assert.match(app.html(), /クラウド同期中/);
+    assert.match(app.html(), /新夫/);
+
+    app.$('#form-supabase-config').setAttribute('data-test-marker', 'keep');
+    const toastsBefore = app.toasts.length;
+    const onChangeBefore = server.onChange;
+
+    // 古い送信が後から失敗しても、新しい接続・Realtime・表示を壊さないこと
+    failHeld(held);
+    await settle();
+
+    assert.equal(app.toasts.length, toastsBefore, `${pauseAt}: 古い失敗ではトーストを出さない`);
+    assert.equal(app.$('#form-supabase-config').getAttribute('data-test-marker'), 'keep', `${pauseAt}: 古い失敗では再描画しない`);
+    assert.match(app.html(), /クラウド同期中/);
+    assert.match(app.html(), /新夫/);
+    assert.deepEqual(app.shownIds(), ['c2']);
+    assert.deepEqual(app.values('data-delete-log-id'), ['new-log']);
+    assert.equal(server.onChange, onChangeBefore);
+  }
+});
+
+test('load_double_submit_stale_call_does_not_create_household', async () => {
+  seedLocal();
+  server.profile = null;
+  const app = await boot();
+  app.$('#supabase-url').value = 'http://pairpay.invalid';
+  app.$('#supabase-anon-key').value = 'test-key';
+
+  const held = server.hold('GET profiles');
+  await app.submit('#form-supabase-config');
+  assert.ok(server.calls.includes('GET profiles'));
+
+  server.fail = (call) => (call === 'GET profiles' ? 500 : undefined);
+  await app.submit('#form-supabase-config');
+  assert.doesNotMatch(app.html(), /クラウド同期中/);
+
+  server.fail = () => undefined;
+  held.release();
+  await settle();
+
+  assert.equal(creates(), 0, '古い呼び出しは世帯を作成しない');
+  assert.doesNotMatch(app.html(), /クラウド同期中/);
 });

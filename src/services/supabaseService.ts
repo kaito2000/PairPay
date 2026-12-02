@@ -3,6 +3,11 @@ import { getSupabaseClient } from '../supabase.ts';
 import { Expense, Household, RecurringTemplate, SettlementLog } from '../types.ts';
 import { hydrateExpensesTags, hydrateExpenseTags, encodeTitleWithTags, saveLocalTags } from '../utils/tagSync.ts';
 
+export type HouseholdFetchResult =
+  | { status: 'found'; household: Household }
+  | { status: 'not_found' }
+  | { status: 'error'; errorMsg: string };
+
 export class SupabaseService {
   private static realtimeChannel: RealtimeChannel | null = null;
 
@@ -207,27 +212,72 @@ export class SupabaseService {
 
 
   /**
+   * 世帯情報の取得状態を判別して返す (見つかった / 未所属 / エラー)
+   */
+  static async getHouseholdStatus(): Promise<HouseholdFetchResult> {
+    const supabase = getSupabaseClient();
+    if (!supabase) return { status: 'error', errorMsg: 'Supabaseクライアントの初期化に失敗しました' };
+
+    const { userId, errorMsg } = await this.ensureAuth();
+    if (!userId) return { status: 'error', errorMsg: errorMsg || '認証に失敗しました' };
+
+    const { data: profileData, error: profileError, status: profileStatus } = await supabase
+      .from('profiles')
+      .select('household_id, display_name')
+      .eq('id', userId);
+
+    if (profileError || profileStatus !== 200 || !Array.isArray(profileData)) {
+      console.error('Failed to fetch profile', profileError, profileStatus);
+      return {
+        status: 'error',
+        errorMsg: `プロフィールの取得に失敗しました: ${profileError?.message || `HTTP ${profileStatus}`}`,
+      };
+    }
+
+    if (profileData.length === 0) {
+      return { status: 'not_found' };
+    }
+
+    if (profileData.length > 1) {
+      return { status: 'error', errorMsg: 'プロフィールデータが不正です' };
+    }
+
+    const row = profileData[0] as Record<string, unknown> | null;
+    if (!row || typeof row !== 'object' || !('household_id' in row)) {
+      return { status: 'error', errorMsg: 'プロフィールデータの形式が不正です' };
+    }
+
+    if (row.household_id === null) {
+      return { status: 'not_found' };
+    }
+
+    if (typeof row.household_id !== 'string' || row.household_id === '') {
+      return { status: 'error', errorMsg: '世帯IDの形式が不正です' };
+    }
+
+    const { data: householdData, error: householdError, status: householdStatus } = await supabase
+      .from('households')
+      .select('*')
+      .eq('id', row.household_id)
+      .single();
+
+    if (householdError || householdStatus !== 200 || !householdData) {
+      console.error('Failed to fetch household', householdError);
+      return {
+        status: 'error',
+        errorMsg: `世帯情報の取得に失敗しました: ${householdError?.message || 'データが見つかりません'}`,
+      };
+    }
+
+    return { status: 'found', household: householdData as Household };
+  }
+
+  /**
    * 世帯情報を取得
    */
   static async getHousehold(): Promise<Household | null> {
-    const supabase = getSupabaseClient();
-    if (!supabase) return null;
-
-    const profile = await this.getCurrentProfile();
-    if (!profile || !profile.householdId) return null;
-
-    const { data, error } = await supabase
-      .from('households')
-      .select('*')
-      .eq('id', profile.householdId)
-      .single();
-
-    if (error) {
-      console.error('Failed to fetch household', error);
-      return null;
-    }
-
-    return data as Household;
+    const result = await this.getHouseholdStatus();
+    return result.status === 'found' ? result.household : null;
   }
 
   /**
