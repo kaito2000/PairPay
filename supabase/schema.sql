@@ -71,6 +71,9 @@ create policy "Allow update households for members"
 on public.households for update
 using (
   id in (select household_id from public.profiles where id = auth.uid())
+)
+with check (
+  id in (select household_id from public.profiles where id = auth.uid())
 );
 
 -- ==============================================================================
@@ -174,6 +177,9 @@ drop policy if exists "Users can update expenses in same household" on public.ex
 create policy "Users can update expenses in same household"
 on public.expenses for update
 using (
+  household_id in (select household_id from public.profiles where id = auth.uid())
+)
+with check (
   household_id in (select household_id from public.profiles where id = auth.uid())
 );
 
