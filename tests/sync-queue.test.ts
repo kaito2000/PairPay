@@ -50,18 +50,27 @@ test('partial_success_keeps_failures', async () => {
   assert.deepEqual(pending(), ['b']);
 });
 
-// 不具合の固定: 送信中に積んだ項目は、処理後の保存で上書きされて消える
-test('enqueue_during_flush_is_lost', async () => {
+test('enqueue_during_flush_is_kept', async () => {
   enqueue('a');
   await Queue.processQueue(async () => {
     enqueue('b');
     return true;
   });
-  assert.deepEqual(pending(), []);
+  assert.deepEqual(pending(), ['b']);
 });
 
-// 不具合の固定: 排他がないので、並行して送信すると同じ項目を2回実行する
-test('concurrent_flush_runs_twice', async () => {
+test('succeeded_items_removed_one_by_one', async () => {
+  enqueue('a', 'b', 'c');
+  // 各項目の送信時点で保存されている内容 = そこで強制終了した場合に残るもの
+  const atSend: string[][] = [];
+  await Queue.processQueue(async () => {
+    atSend.push(pending());
+    return true;
+  });
+  assert.deepEqual(atSend, [['a', 'b', 'c'], ['b', 'c'], ['c']]);
+});
+
+test('concurrent_flush_runs_once', async () => {
   enqueue('a');
   const seen: string[] = [];
   const executor = async (item: any) => {
@@ -70,7 +79,23 @@ test('concurrent_flush_runs_twice', async () => {
     return true;
   };
   await Promise.all([Queue.processQueue(executor), Queue.processQueue(executor)]);
-  assert.deepEqual(seen, ['a', 'a']);
+  assert.deepEqual(seen, ['a']);
+
+  // 終わったあとは、また送信できる
+  enqueue('b');
+  await Queue.processQueue(executor);
+  assert.deepEqual(seen, ['a', 'b']);
+});
+
+test('newer_write_replaces_pending_update_of_same_expense', () => {
+  const update = (id: string, title: string) => Queue.enqueue('update_expense', { id, title });
+  const summary = () => Queue.getQueue().map((i) => [i.action, i.payload.id, i.payload.title ?? null]);
+  update('a', 'v1');
+  update('b', 'v1');
+  update('a', 'v2');
+  assert.deepEqual(summary(), [['update_expense', 'b', 'v1'], ['update_expense', 'a', 'v2']]);
+  enqueue('a');
+  assert.deepEqual(summary(), [['update_expense', 'b', 'v1'], ['delete_expense', 'a', null]]);
 });
 
 test('corrupt_queue_reads_empty', () => {
