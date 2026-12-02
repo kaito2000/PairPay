@@ -1167,3 +1167,86 @@ test('month_change_while_waiting_does_not_move_the_settlement', async () => {
   const settle = sentWrites().find((r) => r.body?.is_settled === true)!;
   assert.equal(settle.query, `?${monthRange}&is_settled=eq.false`);
 });
+
+// ---------------------------------------------------------------------------
+// DEV-28: 精算ログ保存・削除の失敗時のキュー積みと、同じ月の操作の整合性
+// ---------------------------------------------------------------------------
+test('online_settle_queues_log_when_log_save_fails', async () => {
+  const app = await bootMonth(false);
+  server.fail = (call) => (call === 'POST settlement_logs' ? 500 : undefined);
+  server.requests = [];
+
+  await app.click('#btn-settle-all');
+  assert.deepEqual(queued(), ['add_settlement_log']);
+  assert.deepEqual(monthWrites().slice(0, 2), ['精算', 'ログ保存']);
+
+  // 回復後にキューから再送され、キューが空になる
+  server.fail = () => undefined;
+  server.requests = [];
+  await comeBack();
+  assert.deepEqual(monthWrites(), ['ログ保存']);
+  assert.deepEqual(queued(), []);
+});
+
+test('online_unsettle_queues_log_delete_when_log_delete_fails', async () => {
+  const app = await bootMonth(true);
+  server.fail = (call) => (call === 'DELETE settlement_logs' ? 500 : undefined);
+  server.requests = [];
+
+  await app.click('#btn-settle-all');
+  assert.deepEqual(queued(), ['delete_settlement_log_by_month']);
+  assert.deepEqual(monthWrites().slice(0, 2), ['取消', 'ログ削除']);
+
+  // 回復後にキューから再送され、キューが空になる
+  server.fail = () => undefined;
+  server.requests = [];
+  await comeBack();
+  assert.deepEqual(monthWrites(), ['ログ削除']);
+  assert.deepEqual(queued(), []);
+});
+
+test('repro_m1_stale_log_save_after_realtime_unsettle', async () => {
+  const app = await bootMonth(false);
+  const release = hold('POST', (b) => b?.year_month === MONTH);
+  server.fail = (call) => (call === 'POST settlement_logs' ? 500 : undefined);
+
+  // 1. 精算を押す（PATCH expenses は通り、POST settlement_logs だけ止まる）
+  await app.click('#btn-settle-all');
+
+  // 2. Realtime 通知で画面が取消ボタンに変わり、取消を実行する
+  server.expenses = [expense('c1', '精算済み', { is_settled: true })];
+  server.onChange?.();
+  await settle();
+  server.requests = [];
+  await app.click('#btn-settle-all');
+  assert.deepEqual(monthWrites(), ['取消', 'ログ削除']);
+
+  // 3. 止めていた古い精算の POST が 500 で失敗しても、キューに積まれず再送もされない
+  await release();
+  assert.deepEqual(queued(), []);
+  server.fail = () => undefined;
+  server.requests = [];
+  await comeBack();
+  assert.deepEqual(monthWrites(), []);
+});
+
+test('repro_m1_stale_log_save_does_not_overwrite_failed_unsettle_log_delete', async () => {
+  const app = await bootMonth(false);
+  const release = hold('POST', (b) => b?.year_month === MONTH);
+  server.fail = (call) => (call === 'POST settlement_logs' ? 500 : undefined);
+
+  await app.click('#btn-settle-all');
+
+  // Realtime 通知後に取消を押し、今度はログ削除も 500 で失敗してキューに積まれる
+  server.expenses = [expense('c1', '精算済み', { is_settled: true })];
+  server.onChange?.();
+  await settle();
+  server.fail = (call) => (call === 'POST settlement_logs' || call === 'DELETE settlement_logs' ? 500 : undefined);
+  await app.click('#btn-settle-all');
+  assert.deepEqual(queued(), ['delete_settlement_log_by_month']);
+
+  // 止めていた古い精算の POST が 500 で失敗しても、新しい delete_settlement_log_by_month を上書きしない
+  await release();
+  assert.deepEqual(queued(), ['delete_settlement_log_by_month']);
+});
+

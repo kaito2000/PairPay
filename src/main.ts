@@ -101,6 +101,8 @@ async function sendExpenseWrite(id: string, send: () => Promise<boolean>): Promi
 
 // 直接送信中の月 (`世帯|年月`)。同じ月の古い未送信の精算・取消を並行して送らない
 const directMonthWrites = new Set<string>();
+// 月ごとの操作の通し番号。後の操作があれば、古い操作の失敗をキューに積まない
+const monthOpSeq = new Map<string, number>();
 
 // 精算・取消を直接送る。同じ月の未送信は、直接の送信が成功するまでキューに残す (途中で再読み込みしても失わない)。
 // 送信中の再送があれば、終わるのを待ってから送る (後から届いて巻き戻さないように)
@@ -1022,6 +1024,14 @@ function attachEventListeners(
     const action = btnSettleAll.dataset.action;
     // 送信を待つ間に表示月が切り替わっても、押した月を対象にする
     const yearMonth = selectedYearMonth;
+    if (action !== 'unsettle' && unsettledCountInMonth === 0) {
+      showToast(`${selectedMonthLabel}に未精算の支出はありません`, 'info');
+      return;
+    }
+    const monthKey = `${household.id}|${yearMonth}`;
+    const opSeq = (monthOpSeq.get(monthKey) ?? 0) + 1;
+    monthOpSeq.set(monthKey, opSeq);
+    const isLatestMonthOp = () => monthOpSeq.get(monthKey) === opSeq;
 
     // 精算を取り消す場合 (未精算に戻す & その月の履歴も削除)
     if (action === 'unsettle') {
@@ -1034,7 +1044,10 @@ function attachEventListeners(
             throw new Error(`Supabase unsettleMonth returned false for ${yearMonth}`);
           }
           SyncQueueService.setPendingSettled(household.id, yearMonth, false);
-          await SupabaseService.deleteSettlementLogByMonth(household.id, yearMonth);
+          const logDeleted = await SupabaseService.deleteSettlementLogByMonth(household.id, yearMonth);
+          if (!logDeleted && isLatestMonthOp()) {
+            SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth });
+          }
           expenses = await SupabaseService.getExpenses();
           settlementLogs = await SupabaseService.getSettlementLogs();
           LocalStorageService.unsettleMonth(yearMonth);
@@ -1042,9 +1055,11 @@ function attachEventListeners(
           void resendPending();
         } catch (e) {
           console.warn('Online unsettle failed, fallback to local storage and queue', e);
-          SyncQueueService.setPendingSettled(household.id, yearMonth, false);
-          SyncQueueService.enqueue('unsettle_month', { householdId: household.id, yearMonth });
-          SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth });
+          if (isLatestMonthOp()) {
+            SyncQueueService.setPendingSettled(household.id, yearMonth, false);
+            SyncQueueService.enqueue('unsettle_month', { householdId: household.id, yearMonth });
+            SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth });
+          }
           LocalStorageService.unsettleMonth(yearMonth);
           LocalStorageService.deleteSettlementLogByMonth(yearMonth);
           expenses = LocalStorageService.getExpenses();
@@ -1063,12 +1078,6 @@ function attachEventListeners(
       }
       renderApp();
       showToast(`${selectedMonthLabel}の精算を取り消しました ↩️`);
-      return;
-    }
-
-    // 精算を完了にする場合 (ダイアログ不要で即時反映)
-    if (unsettledCountInMonth === 0) {
-      showToast(`${selectedMonthLabel}に未精算の支出はありません`, 'info');
       return;
     }
 
@@ -1104,7 +1113,10 @@ function attachEventListeners(
           throw new Error(`Supabase settleMonth returned false for ${yearMonth}`);
         }
         SyncQueueService.setPendingSettled(household.id, yearMonth, true);
-        await SupabaseService.addSettlementLog(logData);
+        const logSaved = await SupabaseService.addSettlementLog(logData);
+        if (!logSaved && isLatestMonthOp()) {
+          SyncQueueService.enqueue('add_settlement_log', logData);
+        }
         expenses = await SupabaseService.getExpenses();
         settlementLogs = await SupabaseService.getSettlementLogs();
         LocalStorageService.settleMonth(yearMonth);
@@ -1112,9 +1124,11 @@ function attachEventListeners(
         void resendPending();
       } catch (e) {
         console.warn('Online settle failed, fallback to local storage and queue', e);
-        SyncQueueService.setPendingSettled(household.id, yearMonth, true);
-        SyncQueueService.enqueue('settle_month', { householdId: household.id, yearMonth });
-        SyncQueueService.enqueue('add_settlement_log', logData);
+        if (isLatestMonthOp()) {
+          SyncQueueService.setPendingSettled(household.id, yearMonth, true);
+          SyncQueueService.enqueue('settle_month', { householdId: household.id, yearMonth });
+          SyncQueueService.enqueue('add_settlement_log', logData);
+        }
         LocalStorageService.settleMonth(yearMonth);
         LocalStorageService.addSettlementLog(logData);
         expenses = LocalStorageService.getExpenses();
