@@ -13,6 +13,8 @@ const schemaSql = () =>
   process.env.PAIRPAY_SCHEMA ? readFileSync(process.env.PAIRPAY_SCHEMA, 'utf8') : read('supabase/schema.sql');
 const migrationSql = () => read('supabase/dev12-rls.sql');
 const rollbackSql = () => read('supabase/dev12-rls-rollback.sql');
+const dev28MigrationSql = () => read('supabase/dev28-settlement-log-rls.sql');
+const dev28RollbackSql = () => read('supabase/dev28-settlement-log-rls-rollback.sql');
 
 // Supabase が用意している auth スキーマ・ロール・既定権限の代わり
 const SUPABASE_STUB = `
@@ -223,6 +225,7 @@ test('rls_unaffiliated_can_only_use_rpc', async () => {
   for (const table of TABLES) {
     assert.equal((await rows(db, `select * from public.${table}`)).length, 0, `${table} が未所属から読める`);
   }
+  assert.equal(await affected(db, 'update public.settlement_logs set amount = 1 where household_id = $1', [a.id]), 0);
   const own = await createHousehold(db);
   assert.ok(own.id);
   assert.equal(await countVisible(db, 'households', own.id), 1);
@@ -240,6 +243,7 @@ test('rls_anon_denied', async () => {
   for (const table of TABLES) {
     assert.equal((await rows(db, `select * from public.${table}`)).length, 0, `${table} が anon から読める`);
   }
+  assert.equal(await affected(db, 'update public.settlement_logs set amount = 1 where household_id = $1', [a.id]), 0);
   await assert.rejects(createHousehold(db), /認証が必要です/);
   await assert.rejects(join(db, a.join_code), /認証が必要です/);
 });
@@ -285,6 +289,9 @@ test('rls_member_normal_flow', async () => {
 
   const [log] = await insertLog(db, a.id);
   assert.equal(await countVisible(db, 'settlement_logs', a.id), 2);
+  assert.equal(await affected(db, 'update public.settlement_logs set amount = 150 where id = $1', [log.id]), 1);
+  assert.equal(await affected(db, 'update public.settlement_logs set amount = 250 where id = $1', [log.id]), 1);
+  assert.equal(await countVisible(db, 'settlement_logs', a.id), 2);
   assert.equal(await affected(db, 'delete from public.settlement_logs where id = $1', [log.id]), 1);
 
   const [template] = await insertTemplate(db, a.id);
@@ -293,6 +300,44 @@ test('rls_member_normal_flow', async () => {
 
   await asUser(db, ALICE);
   assert.equal((await rows(db, 'select user1_name from public.households where id = $1', [a.id]))[0].user1_name, 'う');
+});
+
+test('rls_settlement_log_cannot_reassign_household', async () => {
+  const db = await freshDb();
+  const { a, c } = await seed(db);
+  await asUser(db, ALICE);
+  const [log] = await insertLog(db, a.id);
+  await assert.rejects(
+    db.query('update public.settlement_logs set household_id = $1 where id = $2', [c.id, log.id]),
+    RLS_ERROR
+  );
+  assert.equal(
+    (await rows(db, 'select household_id from public.settlement_logs where id = $1', [log.id]))[0].household_id,
+    a.id
+  );
+});
+
+test('rls_outsider_unfiltered_update_cannot_pull_logs', async () => {
+  const db = await freshDb();
+  const { a, c } = await seed(db);
+  await asUser(db, MALLORY);
+  await db.query('update public.settlement_logs set household_id = $1', [c.id]).catch(() => {});
+  await asSuper(db);
+  assert.equal((await rows(db, 'select 1 from public.settlement_logs where household_id = $1', [a.id])).length, 1);
+  assert.equal((await rows(db, 'select 1 from public.settlement_logs where household_id = $1', [c.id])).length, 0);
+});
+
+test('rls_member_unfiltered_update_cannot_push_logs', async () => {
+  const db = await freshDb();
+  const { a, c } = await seed(db);
+  await asUser(db, ALICE);
+  await assert.rejects(
+    db.query('update public.settlement_logs set household_id = $1', [c.id]),
+    RLS_ERROR
+  );
+  await asSuper(db);
+  assert.equal((await rows(db, 'select 1 from public.settlement_logs where household_id = $1', [a.id])).length, 1);
+  assert.equal((await rows(db, 'select 1 from public.settlement_logs where household_id = $1', [c.id])).length, 0);
 });
 
 test('migration_aborts_without_rpc', async () => {
@@ -378,6 +423,60 @@ test('rollback_restores', async () => {
   await asSuper(db);
   await db.exec(migrationSql());
   await assertClosed(db, a.id);
+});
+
+test('dev28_migration_and_rollback', async () => {
+  const db = await freshDb();
+  const { a, c } = await seed(db);
+
+  // 変更前（UPDATE ポリシー無し）の状態を作る
+  await db.exec(dev28RollbackSql());
+  const beforePolicies = await policies(db);
+  const beforeLogs = await rows(db, 'select id, household_id, year_month, amount from public.settlement_logs order by id');
+  assert.equal(beforeLogs.length, 1);
+
+  await asUser(db, ALICE);
+  assert.equal(await affected(db, 'update public.settlement_logs set amount = 99 where id = $1', [beforeLogs[0].id]), 0);
+
+  // 差分 SQL 適用（再実行しても安全、既存行は壊れない）
+  await asSuper(db);
+  await db.exec(dev28MigrationSql());
+  await db.exec(dev28MigrationSql());
+  assert.deepEqual(
+    await rows(db, 'select id, household_id, year_month, amount from public.settlement_logs order by id'),
+    beforeLogs
+  );
+
+  await asUser(db, ALICE);
+  assert.equal(await affected(db, 'update public.settlement_logs set amount = 99 where id = $1', [beforeLogs[0].id]), 1);
+  await assert.rejects(
+    db.query('update public.settlement_logs set household_id = $1 where id = $2', [c.id, beforeLogs[0].id]),
+    RLS_ERROR
+  );
+  await assert.rejects(
+    db.query('update public.settlement_logs set household_id = $1', [c.id]),
+    RLS_ERROR
+  );
+  await asUser(db, MALLORY);
+  assert.equal(await affected(db, 'update public.settlement_logs set amount = 1 where household_id = $1', [a.id]), 0);
+  await db.query('update public.settlement_logs set household_id = $1', [c.id]).catch(() => {});
+  await asSuper(db);
+  assert.equal((await rows(db, 'select 1 from public.settlement_logs where household_id = $1', [a.id])).length, 1);
+  assert.equal((await rows(db, 'select 1 from public.settlement_logs where household_id = $1', [c.id])).length, 0);
+
+  // ロールバック（再実行しても安全、既存行を保持しつつ元に戻る）
+  await asSuper(db);
+  await db.exec(dev28RollbackSql());
+  await db.exec(dev28RollbackSql());
+  assert.deepEqual(await policies(db), beforePolicies);
+  const afterRollbackLogs = await rows(db, 'select id, household_id, year_month, amount from public.settlement_logs order by id');
+  assert.equal(afterRollbackLogs.length, 1);
+  assert.equal(afterRollbackLogs[0].amount, 99);
+
+  // ロールバック後に再適用できる
+  await db.exec(dev28MigrationSql());
+  await asUser(db, ALICE);
+  assert.equal(await affected(db, 'update public.settlement_logs set amount = 120 where id = $1', [beforeLogs[0].id]), 1);
 });
 
 // ---------------------------------------------------------------------------

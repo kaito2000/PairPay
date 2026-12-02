@@ -251,6 +251,16 @@ with check (
   household_id in (select household_id from public.profiles where id = auth.uid())
 );
 
+drop policy if exists "Users can update settlement logs in same household" on public.settlement_logs;
+create policy "Users can update settlement logs in same household"
+on public.settlement_logs for update
+using (
+  household_id in (select household_id from public.profiles where id = auth.uid())
+)
+with check (
+  household_id in (select household_id from public.profiles where id = auth.uid())
+);
+
 drop policy if exists "Users can delete settlement logs in same household" on public.settlement_logs;
 create policy "Users can delete settlement logs in same household"
 on public.settlement_logs for delete
