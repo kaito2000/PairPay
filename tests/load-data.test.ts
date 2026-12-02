@@ -185,13 +185,13 @@ test('auth_failure_boot_shows_local_without_requests', async () => {
   assert.deepEqual(app.shownIds(), ['local-1']);
   assert.match(app.html(), /ローカル\s*</);
 
-  // 不具合の固定: このあとの記録は、認証できるようになってもキューに入らない
+  // 認証回復後に online へ復帰するとクラウド同期に復帰し、以後の支出がクラウドへ届く
   server.authError = null;
-  await app.addExpense('認証失敗後の記録');
   await app.setOnline(true);
-  assert.deepEqual(queued(), []);
-  assert.deepEqual(server.calls, []);
-  assert.equal(stored(KEYS.expenses)[0].title, '認証失敗後の記録');
+  assert.match(app.html(), /クラウド同期中/);
+  await app.addExpense('認証回復後の記録');
+  assert.ok(server.calls.includes('POST expenses'));
+  assert.equal(server.requests.some((r) => r.call === 'POST expenses' && r.body?.title === '認証回復後の記録'), true);
 });
 
 test('auth_failure_on_connect_reports_auth_error', async () => {
@@ -665,5 +665,91 @@ test('load_double_submit_stale_call_does_not_create_household', async () => {
   await settle();
 
   assert.equal(creates(), 0, '古い呼び出しは世帯を作成しない');
+  assert.doesNotMatch(app.html(), /クラウド同期中/);
+});
+
+test('boot_failure_recovers_on_online_and_sends_expenses', async () => {
+  useCloud();
+  seedLocal();
+  Queue.enqueue('delete_expense', { id: 'z' });
+  server.mode = 'down';
+  const app = await boot();
+
+  assert.match(app.html(), /同期待機中 \(1件\)/);
+  assert.deepEqual(app.shownIds(), ['local-1']);
+  assert.deepEqual(queued(), ['delete_expense']);
+
+  server.mode = 'ok';
+  await app.setOnline(true);
+
+  assert.match(app.html(), /クラウド同期中/);
+  assert.ok(server.calls.includes('DELETE expenses'));
+  assert.deepEqual(queued(), []);
+
+  await app.addExpense('回復後の記録');
+  assert.ok(server.calls.includes('POST expenses'));
+  assert.equal(server.requests.some((r) => r.call === 'POST expenses' && r.body?.title === '回復後の記録'), true);
+});
+
+test('boot_failure_recovers_on_visibility_visible_and_sends_expenses', async () => {
+  useCloud();
+  seedLocal();
+  server.fail = () => 500;
+  const app = await boot();
+
+  assert.match(app.html(), /ローカル\s*</);
+  assert.deepEqual(app.shownIds(), ['local-1']);
+
+  server.fail = () => undefined;
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  await settle();
+
+  assert.match(app.html(), /クラウド同期中/);
+  await app.addExpense('前面復帰後の記録');
+  assert.ok(server.calls.includes('POST expenses'));
+  assert.equal(server.requests.some((r) => r.call === 'POST expenses' && r.body?.title === '前面復帰後の記録'), true);
+});
+
+test('boot_failure_visibility_keeps_open_input_modal', async () => {
+  useCloud();
+  seedLocal();
+  server.fail = () => 500;
+  const app = await boot();
+
+  assert.match(app.html(), /ローカル\s*</);
+  app.$('#expense-modal-overlay').classList.remove('hidden');
+  app.$('#input-title').value = '入力中の内容';
+
+  server.fail = () => undefined;
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  await settle();
+
+  assert.equal(app.$('#expense-modal-overlay').classList.contains('hidden'), false);
+  assert.equal(app.$('#input-title').value, '入力中の内容');
+  await app.addExpense('モーダル経由の記録');
+  assert.ok(server.calls.includes('POST expenses'));
+  assert.equal(server.requests.some((r) => r.call === 'POST expenses' && r.body?.title === 'モーダル経由の記録'), true);
+});
+
+test('manual_connect_failure_does_not_auto_retry', async () => {
+  seedLocal();
+  const app = await boot();
+  server.fail = (call) => (call === 'GET profiles' ? 500 : undefined);
+  app.$('#supabase-url').value = 'http://pairpay.invalid';
+  app.$('#supabase-anon-key').value = 'test-key';
+  await app.submit('#form-supabase-config');
+
+  assert.doesNotMatch(app.html(), /クラウド同期中/);
+  const callsAfterManualFailure = server.calls.length;
+
+  server.fail = () => undefined;
+  await app.setOnline(true);
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  await settle();
+
+  assert.equal(server.calls.length, callsAfterManualFailure);
   assert.doesNotMatch(app.html(), /クラウド同期中/);
 });

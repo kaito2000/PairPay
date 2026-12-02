@@ -75,6 +75,8 @@ let selectedYearMonth: string = getCurrentYearMonth();
 let showAllExpenses = true;
 let selectedTag: string | null = null;
 let isCloudSyncActive = false;
+let needsCloudReconnect = false;
+let reconnectPromise: Promise<boolean> | null = null;
 let cloudSyncGen = 0;
 let loadSeq = 0;
 let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
@@ -231,6 +233,7 @@ async function loadData(): Promise<{ success: boolean; errorMsg?: string; stale?
         settlementLogs = nextLogs;
         recurringTemplates = nextRecurring;
         isCloudSyncActive = true;
+        needsCloudReconnect = false;
         const syncGen = ++cloudSyncGen;
 
         // リアルタイム変更購読の開始
@@ -1340,6 +1343,7 @@ function attachEventListeners(
     const anonKey = keyInput.value.trim();
 
     if (submitBtn) submitBtn.disabled = true;
+    needsCloudReconnect = false;
     saveSupabaseConfig({ url, anonKey });
     showToast('Supabase接続をテスト中...', 'info');
 
@@ -1367,6 +1371,7 @@ function attachEventListeners(
       SupabaseService.unsubscribe();
       clearSupabaseConfig();
       isCloudSyncActive = false;
+      needsCloudReconnect = false;
       household = LocalStorageService.getHousehold();
       expenses = LocalStorageService.getExpenses();
       settingsModalOverlay?.classList.add('hidden');
@@ -1722,9 +1727,33 @@ async function flushSyncQueue() {
   return succeeded;
 }
 
+// 起動時にクラウド接続できなかった場合のみ再試行する
+async function retryBootCloudConnect(): Promise<boolean> {
+  if (!needsCloudReconnect || isCloudSyncActive || !isOnline || !getSupabaseConfig()) {
+    return false;
+  }
+  if (reconnectPromise) return reconnectPromise;
+  reconnectPromise = (async () => {
+    const result = await loadData();
+    if (result.stale) return false;
+    if (result.success && isCloudSyncActive) {
+      needsCloudReconnect = false;
+      return true;
+    }
+    return false;
+  })();
+  try {
+    return await reconnectPromise;
+  } finally {
+    reconnectPromise = null;
+  }
+}
+
 // 画面の操作とは別に再送する。入力画面が開いている間は、入力を消さないよう再描画しない
 async function resendPending() {
-  if (!(await flushSyncQueue())) return;
+  const reconnected = await retryBootCloudConnect();
+  const flushed = await flushSyncQueue();
+  if (!reconnected && !flushed) return;
   const inputOpen = ['expense', 'settings', 'recurring'].some(
     (name) => document.getElementById(`${name}-modal-overlay`)?.classList.contains('hidden') === false
   );
@@ -1739,6 +1768,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('online', async () => {
   isOnline = true;
   showToast('オンラインに復帰しました 🌐', 'info');
+  await retryBootCloudConnect();
   await flushSyncQueue();
   renderApp();
 });
@@ -1753,6 +1783,7 @@ window.addEventListener('offline', () => {
 document.addEventListener('DOMContentLoaded', async () => {
   const result = await loadData();
   if (result.stale) return;
+  needsCloudReconnect = Boolean(getSupabaseConfig()) && !isCloudSyncActive;
   await flushSyncQueue();
   renderApp();
 });
