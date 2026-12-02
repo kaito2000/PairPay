@@ -1,11 +1,12 @@
 // クラウド同期中の書き込みが、オフラインや通信失敗のときにどうなるか (main.ts) を固定する。
 // 「不具合の固定」と書いたテストは望ましい仕様ではない。直すときはテストも更新する。
-import test, { beforeEach } from 'node:test';
+import test, { afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { boot, expense, KEYS, MONTH, reset, server, settle, stored, useCloud } from './helpers/app.ts';
 import { SyncQueueService as Queue } from '../src/services/syncQueue.ts';
 
 const localExpense = expense('local-1', 'ローカルの記録', { household_id: 'local-household-1' });
+const baseFetch = globalThis.fetch;
 
 beforeEach(() => {
   reset();
@@ -13,6 +14,10 @@ beforeEach(() => {
   localStorage.setItem(KEYS.expenses, JSON.stringify([localExpense]));
   localStorage.setItem(KEYS.recurring, '[]');
   server.expenses = [expense('c1', 'クラウドの記録')];
+});
+
+afterEach(() => {
+  globalThis.fetch = baseFetch;
 });
 
 const queued = () => Queue.getQueue().map((item) => item.action);
@@ -1295,5 +1300,24 @@ test('unsent_create_settled_then_unsettled_is_sent_as_unsettled', async () => {
   const post = server.requests.find((r) => r.call === 'POST expenses');
   assert.ok(post, 'POST expenses が送られている');
   assert.equal(post.body.is_settled, false);
+});
+
+test('visibility_resend_keeps_settlement_history_modal_open', async () => {
+  const app = await bootOffline();
+  await app.addExpense('履歴モーダル中の記録');
+  assert.deepEqual(queued(), ['create_expense']);
+
+  server.fail = () => 500;
+  await app.setOnline(true);
+  assert.deepEqual(queued(), ['create_expense']);
+
+  app.$('#settlement-history-modal-overlay').classList.remove('hidden');
+  server.fail = () => undefined;
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  await settle();
+
+  assert.deepEqual(queued(), []);
+  assert.equal(app.$('#settlement-history-modal-overlay').classList.contains('hidden'), false);
 });
 

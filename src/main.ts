@@ -1754,7 +1754,7 @@ async function resendPending() {
   const reconnected = await retryBootCloudConnect();
   const flushed = await flushSyncQueue();
   if (!reconnected && !flushed) return;
-  const inputOpen = ['expense', 'settings', 'recurring'].some(
+  const inputOpen = ['expense', 'settings', 'recurring', 'settlement-history'].some(
     (name) => document.getElementById(`${name}-modal-overlay`)?.classList.contains('hidden') === false
   );
   if (!inputOpen) renderApp();
