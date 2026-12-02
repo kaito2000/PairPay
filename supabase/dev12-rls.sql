@@ -4,6 +4,7 @@
 -- 戻す場合は dev12-rls-rollback.sql を実行します。
 -- ==============================================================================
 begin;
+set local lock_timeout = '5s';
 
 -- 世帯の作成・参加は RPC 関数だけになるため、関数が無い DB では何も変えずに中断する
 do $$ begin
@@ -26,7 +27,8 @@ end $$;
 create policy "Allow select households for members" on public.households for select
   using (id in (select household_id from public.profiles where id = auth.uid()));
 create policy "Allow update households for members" on public.households for update
-  using (id in (select household_id from public.profiles where id = auth.uid()));
+  using (id in (select household_id from public.profiles where id = auth.uid()))
+  with check (id in (select household_id from public.profiles where id = auth.uid()));
 create policy "Allow select own profile" on public.profiles for select
   using (auth.uid() = id);
 
