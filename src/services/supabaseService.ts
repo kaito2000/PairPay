@@ -343,7 +343,7 @@ export class SupabaseService {
       category: expenseData.category,
       paid_by_name: expenseData.paid_by_name,
       expense_date: expenseData.expense_date,
-      is_settled: false,
+      is_settled: Boolean(expenseData.is_settled),
       split_type: expenseData.split_type || 'ratio',
       tags: expenseData.tags || [],
     };
