@@ -2,7 +2,7 @@
 // 「不具合の固定」と書いたテストは望ましい仕様ではない。直すときはテストも更新する。
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { boot, expense, KEYS, MONTH, reset, server, stored, useCloud } from './helpers/app.ts';
+import { boot, expense, KEYS, MONTH, reset, server, settle, stored, useCloud } from './helpers/app.ts';
 import { SyncQueueService as Queue } from '../src/services/syncQueue.ts';
 
 const localExpense = expense('local-1', 'ローカルの記録', { household_id: 'local-household-1' });
@@ -68,29 +68,52 @@ test('network_error_add_is_queued', async () => {
   assert.ok(localTitles().includes('通信失敗'));
 });
 
-// 不具合の固定: 通信失敗時の削除はキューに入らず失われる。一覧は0件になり、成功の通知が出る
-test('network_error_delete_is_dropped', async () => {
-  const app = await boot();
-  server.mode = 'down';
-  await app.click('[data-delete-id="c1"]');
-  assert.deepEqual(queued(), []);
-  assert.deepEqual(localTitles(), ['ローカルの記録']);
-  assert.deepEqual(app.shownIds(), []);
-  assert.ok(app.toasts.includes('支出を削除しました'), app.toasts.join());
+test('network_error_delete_is_queued_and_delivered', async () => {
+  for (const kind of ['通信失敗', 'HTTPエラー']) {
+    reset();
+    useCloud();
+    localStorage.setItem(KEYS.expenses, JSON.stringify([localExpense]));
+    server.expenses = [expense('c1', 'クラウドの記録')];
+    const app = await boot();
+    if (kind === '通信失敗') server.mode = 'down';
+    else server.fail = (call) => (call === 'DELETE expenses' ? 500 : undefined);
+    await app.click('[data-delete-id="c1"]');
+
+    assert.deepEqual(queuedItems(), [{ action: 'delete_expense', payload: { id: 'c1' } }], kind);
+    assert.deepEqual(localTitles(), ['ローカルの記録']);
+    assert.ok(app.toasts.includes('支出を削除しました（未送信。後で同期します）'), app.toasts.join());
+
+    server.mode = 'ok';
+    server.fail = () => undefined;
+    server.requests = [];
+    await app.setOnline(true);
+    assert.deepEqual(sentWrites(), [{ call: 'DELETE expenses', query: '?id=eq.c1', body: null }], kind);
+    assert.deepEqual(queued(), []);
+  }
 });
 
-// 不具合の固定: 通信失敗時の編集はキューにもローカルにも残らず失われる。成功の通知が出る
-test('network_error_edit_is_dropped', async () => {
-  const app = await boot();
-  server.mode = 'down';
-  await app.click('[data-edit-id="c1"]');
-  app.$('#input-title').value = '編集後';
-  await app.submit('#form-expense');
-  assert.ok(server.calls.includes('PATCH expenses'));
-  assert.deepEqual(queued(), []);
-  assert.deepEqual(localTitles(), ['ローカルの記録']);
-  assert.deepEqual(app.shownIds(), []);
-  assert.ok(app.toasts.some((t) => t.includes('更新しました')), app.toasts.join());
+test('network_error_edit_is_queued_and_delivered', async () => {
+  for (const kind of ['通信失敗', 'HTTPエラー']) {
+    reset();
+    useCloud();
+    localStorage.setItem(KEYS.expenses, JSON.stringify([localExpense]));
+    server.expenses = [expense('c1', 'クラウドの記録')];
+    const app = await boot();
+    if (kind === '通信失敗') server.mode = 'down';
+    else server.fail = (call) => (call === 'PATCH expenses' ? 500 : undefined);
+    await editTitle(app, 'c1', '編集後');
+
+    assert.deepEqual(queued(), ['update_expense'], kind);
+    assert.equal(Queue.getQueue()[0].payload.title, '編集後');
+    assert.ok(app.toasts.some((t) => t.includes('更新しました（未送信。後で同期します）')), app.toasts.join());
+
+    server.mode = 'ok';
+    server.fail = () => undefined;
+    server.requests = [];
+    await app.setOnline(true);
+    assert.deepEqual(sentWrites().map((r) => [r.call, r.query, r.body.title]), [['PATCH expenses', '?id=eq.c1', '編集後']], kind);
+    assert.deepEqual(queued(), []);
+  }
 });
 
 test('network_error_settle_is_queued', async () => {
@@ -577,4 +600,570 @@ test('online_unsettle_saves_locally', async () => {
   assert.deepEqual(settledFlags(), [['local-1', false]]);
   assert.deepEqual(stored(KEYS.logs), [otherLog]);
   assert.deepEqual(queued(), []);
+});
+
+// ---------------------------------------------------------------------------
+// 未送信の書き込みの再送と整理 (DEV-18)
+// ---------------------------------------------------------------------------
+type App = Awaited<ReturnType<typeof boot>>;
+
+const editTitle = async (app: App, id: string, title: string) => {
+  await app.click(`[data-edit-id="${id}"]`);
+  app.$('#input-title').value = title;
+  await app.submit('#form-expense');
+};
+
+/** 画面が前面に戻った */
+const comeBack = async () => {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  await settle();
+};
+
+/** 指定した method (と送信内容) の最初の1回だけ、応答を release() まで止める */
+const hold = (method: string, match = (_body: any) => true) => {
+  const real = globalThis.fetch;
+  let open = () => {};
+  const gate = new Promise<void>((r) => (open = r));
+  let held = false;
+  globalThis.fetch = (async (input: any, init?: any) => {
+    if (!held && init?.method === method && match(init.body ? JSON.parse(init.body) : null)) {
+      held = true;
+      await gate;
+    }
+    return real(input, init);
+  }) as typeof fetch;
+  return async () => {
+    open();
+    await settle();
+    globalThis.fetch = real;
+  };
+};
+
+const pendingEdit = (title: string, extra: Record<string, unknown> = {}) =>
+  Queue.enqueue('update_expense', expense('c1', title, extra));
+const sentSummary = () => sentWrites().map((r) => [r.call, r.query, r.body?.title ?? null]);
+const localId = (title: string): string => stored(KEYS.expenses).find((e: any) => e.title === title).id;
+
+/** オフラインで1件追加した状態 */
+const bootWithUnsentCreate = async () => {
+  const app = await bootOffline();
+  await app.addExpense('未送信');
+  server.requests = [];
+  return { app, id: localId('未送信') };
+};
+
+test('queued_write_flushes_without_online_event', async () => {
+  for (const trigger of ['前面復帰', '次の書き込み成功']) {
+    reset();
+    useCloud();
+    localStorage.setItem(KEYS.expenses, JSON.stringify([localExpense]));
+    server.expenses = [expense('c1', 'クラウドの記録')];
+    const app = await boot();
+    server.mode = 'down';
+    await app.click('[data-delete-id="c1"]');
+    server.mode = 'ok';
+    server.requests = [];
+    if (trigger === '前面復帰') await comeBack();
+    else await app.addExpense('次の記録');
+
+    assert.ok(sentWrites().some((r) => r.call === 'DELETE expenses' && r.query === '?id=eq.c1'), trigger);
+    assert.deepEqual(queued(), [], trigger);
+  }
+});
+
+test('resend_does_not_rerender_while_input_modal_is_open', async () => {
+  const app = await boot();
+  Queue.enqueue('delete_expense', { id: 'z' });
+  await app.click('#btn-open-modal');
+  app.$('#input-title').value = '入力途中';
+  await comeBack();
+
+  assert.deepEqual(queued(), []);
+  assert.equal(app.$('#input-title').value, '入力途中');
+  assert.ok(!app.$('#expense-modal-overlay').classList.contains('hidden'));
+});
+
+test('queued_delete_survives_restart', async () => {
+  const app = await boot();
+  server.mode = 'down';
+  await app.click('[data-delete-id="c1"]');
+  server.mode = 'ok';
+  server.requests = [];
+  await boot();
+
+  assert.deepEqual(sentWrites(), [{ call: 'DELETE expenses', query: '?id=eq.c1', body: null }]);
+  assert.deepEqual(queued(), []);
+});
+
+// 直す前から通る (再送しないことの確認)
+test('refetch_failure_does_not_requeue', async () => {
+  const app = await boot();
+  server.fail = (call) => (call === 'GET expenses' ? 500 : undefined);
+  server.requests = [];
+  await app.click('[data-delete-id="c1"]');
+
+  assert.deepEqual(sentWrites().map((r) => r.call), ['DELETE expenses']);
+  assert.deepEqual(queued(), []);
+});
+
+test('newer_edit_is_not_overwritten_by_queued', async () => {
+  const app = await boot();
+  pendingEdit('古い編集');
+  server.requests = [];
+  await editTitle(app, 'c1', '新しい編集');
+  await comeBack();
+
+  assert.deepEqual(sentSummary(), [['PATCH expenses', '?id=eq.c1', '新しい編集']]);
+  assert.deepEqual(queued(), []);
+});
+
+test('newer_edit_waits_for_the_older_one_being_sent', async () => {
+  const app = await boot();
+  pendingEdit('古い編集');
+  server.requests = [];
+  const release = hold('PATCH');
+  await comeBack();
+  await editTitle(app, 'c1', '新しい編集');
+  await release();
+
+  assert.deepEqual(sentSummary().map((r) => r[2]), ['古い編集', '新しい編集']);
+  assert.deepEqual(queued(), []);
+});
+
+test('queued_edit_is_not_sent_while_newer_edit_is_in_flight', async () => {
+  const app = await boot();
+  pendingEdit('古い編集');
+  server.requests = [];
+  const release = hold('PATCH');
+  await editTitle(app, 'c1', '新しい編集');
+  await comeBack();
+  assert.deepEqual(sentSummary(), []);
+  await release();
+  await comeBack();
+
+  assert.deepEqual(sentSummary().map((r) => r[2]), ['新しい編集']);
+  assert.deepEqual(queued(), []);
+});
+
+test('queued_edit_keeps_later_settlement', async () => {
+  for (const [settledBefore, offline] of [[false, false], [true, false], [false, true]]) {
+    reset();
+    useCloud();
+    localStorage.setItem(KEYS.expenses, JSON.stringify([localExpense]));
+    server.expenses = [expense('c1', 'クラウドの記録', { is_settled: settledBefore })];
+    const app = await boot();
+    if (offline) await app.setOnline(false);
+    pendingEdit('未送信の編集', { is_settled: settledBefore });
+    pendingEdit('別の月', { id: 'c2', is_settled: settledBefore, expense_date: '2026-10-10' });
+    // 直接の精算が成功しても、編集の再送は失敗させて残す
+    server.fail = (call) => (call === 'PATCH expenses' && server.requests.at(-1)!.body.title ? 500 : undefined);
+    await app.click('#btn-settle-all');
+
+    const edits = Queue.getQueue().filter((i) => i.action === 'update_expense');
+    assert.deepEqual(
+      edits.map((i) => [i.payload.id, i.payload.is_settled]),
+      [['c1', !settledBefore], ['c2', settledBefore]],
+      `settledBefore=${settledBefore} offline=${offline}`,
+    );
+  }
+});
+
+test('past_month_delete_and_flush_keep_other_data', async () => {
+  server.expenses = [expense('c1', '当月'), expense('old', '過去', { expense_date: '2026-10-10' })];
+  const app = await boot();
+  await app.click('#btn-prev-month');
+  server.mode = 'down';
+  await app.click('[data-delete-id="old"]');
+  server.mode = 'ok';
+  server.expenses = [expense('c1', '当月')];
+  server.requests = [];
+  await comeBack();
+
+  assert.deepEqual(sentWrites(), [{ call: 'DELETE expenses', query: '?id=eq.old', body: null }]);
+  assert.equal(app.$('#select-month-dropdown').value, '2026-10');
+  assert.deepEqual(app.shownIds(), []);
+  await app.click('#btn-current-month');
+  assert.deepEqual(app.shownIds(), ['c1']);
+});
+
+test('queued_edit_then_delete_stays_deleted', async () => {
+  const app = await boot();
+  pendingEdit('未送信の編集');
+  server.requests = [];
+  await app.click('[data-delete-id="c1"]');
+  await comeBack();
+
+  assert.deepEqual(sentWrites().map((r) => r.call), ['DELETE expenses']);
+  assert.deepEqual(queued(), []);
+});
+
+test('edit_unsent_create_sends_latest', async () => {
+  const { app, id } = await bootWithUnsentCreate();
+  await editTitle(app, id, '編集後');
+  assert.deepEqual(queued(), ['create_expense']);
+  await app.setOnline(true);
+
+  assert.deepEqual(sentSummary(), [['POST expenses', '?select=*', '編集後']]);
+  assert.deepEqual(queued(), []);
+});
+
+test('delete_unsent_create_removes_it', async () => {
+  const { app, id } = await bootWithUnsentCreate();
+  await app.click(`[data-delete-id="${id}"]`);
+  assert.deepEqual(queued(), []);
+  await app.setOnline(true);
+
+  assert.deepEqual(sentWrites(), []);
+  assert.deepEqual(localTitles(), ['ローカルの記録']);
+});
+
+test('unsent_recurring_create_can_be_deleted', async () => {
+  server.recurring = [template];
+  const app = await bootOffline();
+  await app.click('#btn-apply-recurring-to-month');
+  server.requests = [];
+  await app.click(`[data-delete-id="${localId('家賃')}"]`);
+  await app.setOnline(true);
+
+  assert.deepEqual(sentWrites(), []);
+  assert.deepEqual(queued(), []);
+});
+
+test('create_that_failed_online_can_be_deleted', async () => {
+  const app = await boot();
+  server.mode = 'down';
+  await app.addExpense('通信失敗');
+  server.mode = 'ok';
+  server.requests = [];
+  await app.click(`[data-delete-id="${localId('通信失敗')}"]`);
+  await comeBack();
+
+  assert.deepEqual(sentWrites(), []);
+  assert.deepEqual(queued(), []);
+});
+
+test('delete_during_create_send_is_delivered', async () => {
+  const { app, id } = await bootWithUnsentCreate();
+  const release = hold('POST');
+  await app.setOnline(true);
+  await app.click(`[data-delete-id="${id}"]`);
+  await release();
+
+  const [create, remove] = sentWrites();
+  assert.equal(sentWrites().length, 2);
+  assert.equal(create.call, 'POST expenses');
+  assert.equal(remove.call, 'DELETE expenses');
+  assert.match(remove.query, /^\?id=eq\.server-/);
+  assert.deepEqual(queued(), []);
+});
+
+test('edit_during_create_send_is_delivered', async () => {
+  const { app, id } = await bootWithUnsentCreate();
+  const release = hold('POST');
+  await app.setOnline(true);
+  await editTitle(app, id, '送信中の編集');
+  await release();
+
+  const [create, update] = sentWrites();
+  assert.equal(sentWrites().length, 2);
+  assert.equal(create.body.title, '未送信');
+  assert.equal(update.call, 'PATCH expenses');
+  assert.match(update.query, /^\?id=eq\.server-/);
+  assert.equal(update.body.title, '送信中の編集');
+  assert.deepEqual(queued(), []);
+});
+
+test('edit_open_while_create_is_sent_uses_server_id', async () => {
+  const { app, id } = await bootWithUnsentCreate();
+  server.mode = 'down';
+  await app.setOnline(true);
+  server.mode = 'ok';
+  // 作成されたあとの取得では、サーバーの id で返り、別の端末で精算済みになっている
+  server.fail = (call) => {
+    if (call === 'POST expenses') {
+      server.expenses = [expense(`server-${server.calls.length}`, '未送信', { is_settled: true })];
+    }
+    return undefined;
+  };
+  await app.click(`[data-edit-id="${id}"]`);
+  server.requests = [];
+  await comeBack();
+  app.$('#input-title').value = '送信後の編集';
+  await app.submit('#form-expense');
+
+  const update = sentWrites().find((r) => r.call === 'PATCH expenses')!;
+  assert.match(update.query, /^\?id=eq\.server-/);
+  assert.equal(update.body.title, '送信後の編集');
+  assert.equal(update.body.is_settled, true);
+  assert.deepEqual(queued(), []);
+});
+
+// ---------------------------------------------------------------------------
+// 同じ月の精算と取消は、最後の操作だけを送る (DEV-18)
+// ---------------------------------------------------------------------------
+// 別の月と別の世帯の未送信。どの経路でも消してはいけない
+const unrelated = [
+  ['unsettle_month', { householdId: 'h1', yearMonth: '2026-10' }],
+  ['delete_settlement_log_by_month', { householdId: 'h1', yearMonth: '2026-10' }],
+  ['settle_month', { householdId: 'h9', yearMonth: MONTH }],
+  ['add_settlement_log', { household_id: 'h9', year_month: MONTH }],
+] as const;
+const enqueueUnrelated = () => unrelated.forEach(([action, payload]) => Queue.enqueue(action, { ...payload }));
+const unrelatedQueued = unrelated.map(([action, payload]) => ({ action, payload }));
+
+/** この世帯・この月への書き込み。'精算' | '取消' | 'ログ保存' | 'ログ削除' */
+const monthWrites = () =>
+  sentWrites()
+    .filter((r) => r.query.includes('household_id=eq.h1') || r.body?.household_id === 'h1')
+    .filter((r) => !r.query.includes('2026-10'))
+    .map((r) => {
+      if (r.call === 'PATCH expenses') return r.body.is_settled ? '精算' : '取消';
+      return r.call === 'DELETE settlement_logs' ? 'ログ削除' : 'ログ保存';
+    });
+
+const directions = [
+  {
+    name: 'queued_unsettle_then_direct_settle_stays_settled',
+    startSettled: true,
+    first: ['unsettle_month', 'delete_settlement_log_by_month'],
+    second: ['settle_month', 'add_settlement_log'],
+    sent: ['精算', 'ログ保存'],
+    oldSent: '取消',
+  },
+  {
+    name: 'queued_settle_then_direct_unsettle_stays_unsettled',
+    startSettled: false,
+    first: ['settle_month', 'add_settlement_log'],
+    second: ['unsettle_month', 'delete_settlement_log_by_month'],
+    sent: ['取消', 'ログ削除'],
+    oldSent: '精算',
+  },
+];
+const queuePayload = (action: string) =>
+  action === 'add_settlement_log' ? { household_id: 'h1', year_month: MONTH } : { ...monthKey };
+
+/** 端末とクラウドの両方を、指定した精算状態にして起動する */
+const bootMonth = async (isSettled: boolean) => {
+  localStorage.setItem(KEYS.expenses, JSON.stringify([{ ...localExpense, is_settled: isSettled }]));
+  server.expenses = [expense('c1', 'クラウドの記録', { is_settled: isSettled })];
+  return bootConnected();
+};
+
+for (const d of directions) {
+  // 1回目の精算操作が通信失敗し、回復後に逆の操作が直接成功する
+  test(d.name, async () => {
+    const app = await bootMonth(d.startSettled);
+    server.mode = 'down';
+    await app.click('#btn-settle-all');
+    assert.deepEqual(queued(), d.first);
+    enqueueUnrelated();
+    server.mode = 'ok';
+    server.requests = [];
+    await app.click('#btn-settle-all');
+    await comeBack();
+
+    assert.deepEqual(monthWrites(), d.sent);
+    // 別の月と別の世帯の未送信は送られる
+    assert.equal(sentWrites().length, d.sent.length + unrelated.length);
+    assert.deepEqual(queued(), []);
+  });
+
+  test(`${d.name}_when_both_fail`, async () => {
+    const app = await bootMonth(d.startSettled);
+    enqueueUnrelated();
+    server.mode = 'down';
+    await app.click('#btn-settle-all');
+    await app.click('#btn-settle-all');
+
+    assert.deepEqual(queuedItems().slice(0, unrelated.length), unrelatedQueued);
+    assert.deepEqual(queued().slice(unrelated.length), d.second);
+    server.mode = 'ok';
+    server.requests = [];
+    await comeBack();
+    assert.deepEqual(monthWrites(), d.sent);
+  });
+
+  test(`${d.name}_while_offline`, async () => {
+    const app = await bootMonth(d.startSettled);
+    await app.setOnline(false);
+    enqueueUnrelated();
+    await app.click('#btn-settle-all');
+    assert.deepEqual(queued().slice(unrelated.length), d.first);
+    await app.click('#btn-settle-all');
+
+    assert.deepEqual(queuedItems().slice(0, unrelated.length), unrelatedQueued);
+    assert.deepEqual(queued().slice(unrelated.length), d.second);
+    server.requests = [];
+    await app.setOnline(true);
+    assert.deepEqual(monthWrites(), d.sent);
+  });
+
+  // 古い操作を再送している最中に、逆の操作をする
+  test(`${d.name}_while_resending`, async () => {
+    // 画面には新しい操作 (逆の操作) のボタンが出る状態で起動する
+    const app = await bootMonth(!d.startSettled);
+    d.first.forEach((action) => Queue.enqueue(action as any, queuePayload(action)));
+    server.requests = [];
+    const release = hold('PATCH');
+    await comeBack();
+    await app.click('#btn-settle-all');
+    assert.deepEqual(monthWrites(), [], '送信中の再送が終わるまで送らない');
+    await release();
+    await comeBack();
+
+    assert.deepEqual(monthWrites(), [d.oldSent, ...d.sent]);
+    assert.deepEqual(queued(), []);
+  });
+}
+
+/** 月の精算状態だけを変える PATCH (支出の編集は title を持つ) */
+const isMonthPatch = (isSettled: boolean) => (body: any) => !body.title && body.is_settled === isSettled;
+const failExpenseEdit = (call: string) =>
+  call === 'PATCH expenses' && server.requests.at(-1)!.body.title ? 500 : undefined;
+
+// 応答を待つ間に再読み込みしても、未送信の編集と月の操作が同じ精算状態のまま残る
+for (const d of directions) {
+  for (const waiting of ['古い操作の再送', '直接の送信']) {
+    test(`reload_while_waiting_keeps_month_consistent (${d.name}: ${waiting})`, async () => {
+      const app = await bootMonth(d.startSettled);
+      pendingEdit('未送信の編集', { is_settled: d.startSettled });
+      server.mode = 'down';
+      await app.click('#btn-settle-all');
+      // 1回目の操作で確定した状態
+      const confirmed = !d.startSettled;
+      server.mode = 'ok';
+      server.fail = failExpenseEdit;
+
+      const realFetch = globalThis.fetch;
+      hold('PATCH', isMonthPatch(waiting === '直接の送信' ? d.startSettled : confirmed));
+      if (waiting === '古い操作の再送') await comeBack();
+      await app.click('#btn-settle-all');
+
+      const keptState = () => [queued(), Queue.getQueue()[0].payload.is_settled];
+      assert.deepEqual(keptState(), [['update_expense', ...d.first], confirmed]);
+
+      // 再読み込み: 止めた応答は返らず、送信中の状態はメモリと一緒に消える
+      globalThis.fetch = realFetch;
+      (Queue as any).flushing = null;
+      server.fail = () => undefined;
+      server.requests = [];
+      await boot();
+
+      const edit = sentWrites().find((r) => r.query === '?id=eq.c1')!;
+      assert.equal(edit.body.is_settled, confirmed);
+      assert.deepEqual(monthWrites(), [d.oldSent, confirmed ? 'ログ保存' : 'ログ削除']);
+      assert.deepEqual(queued(), []);
+    });
+  }
+
+  test(`${d.name}_keeps_old_ops_unsent_until_direct_send_succeeds`, async () => {
+    const app = await bootMonth(d.startSettled);
+    pendingEdit('未送信の編集', { is_settled: d.startSettled });
+    server.mode = 'down';
+    await app.click('#btn-settle-all');
+    server.mode = 'ok';
+    server.fail = failExpenseEdit;
+    server.requests = [];
+
+    const release = hold('PATCH', isMonthPatch(d.startSettled));
+    await app.click('#btn-settle-all');
+    await comeBack();
+    assert.deepEqual(monthWrites(), [], '直接の送信中は、古い操作を再送しない');
+    assert.deepEqual(queued(), ['update_expense', ...d.first]);
+    await release();
+
+    assert.deepEqual(monthWrites(), d.sent);
+    assert.deepEqual(queued(), ['update_expense']);
+    assert.equal(Queue.getQueue()[0].payload.is_settled, d.startSettled);
+    server.requests = [];
+    await boot();
+    assert.deepEqual(monthWrites(), []);
+  });
+}
+
+/**
+ * 状態を持つ模擬サーバー: 届いた PATCH を順に適用し、c1 の is_settled の最終値を持つ。
+ * hold より先 (内側) に入れる。止めた PATCH は、release されて届いた時点で適用される
+ */
+const trackServerSettled = (initial: boolean) => {
+  const real = globalThis.fetch;
+  const state = { c1: initial };
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const res = await real(input, init);
+    const table = new URL(typeof input === 'string' ? input : (input.url ?? input.href)).pathname;
+    if (res.ok && init?.method === 'PATCH' && table.endsWith('/expenses')) {
+      const body = JSON.parse(init.body);
+      if (typeof body.is_settled === 'boolean') state.c1 = body.is_settled;
+    }
+    return res;
+  }) as typeof fetch;
+  return { state, restore: () => (globalThis.fetch = real) };
+};
+const isEditPatch = (body: any) => !!body?.title;
+
+for (const d of directions) {
+  // 再送中の編集の応答待ちに、直接の精算・取消を押しても、精算状態が古い値に戻らない
+  test(`queued_edit_in_flight_does_not_undo_direct_settlement (${d.name})`, async () => {
+    const app = await bootMonth(d.startSettled);
+    pendingEdit('未送信の編集', { is_settled: d.startSettled });
+    server.requests = [];
+    const tracker = trackServerSettled(d.startSettled);
+    try {
+      const release = hold('PATCH', isEditPatch);
+      await comeBack();
+      await app.click('#btn-settle-all');
+      assert.deepEqual(monthWrites(), [], '送信中の編集が終わるまで送らない');
+      await release();
+      await comeBack();
+
+      const patches = sentWrites().filter((r) => r.call === 'PATCH expenses').map((r) => (isEditPatch(r.body) ? '編集' : r.body.is_settled ? '精算' : '取消'));
+      assert.deepEqual(patches, ['編集', d.startSettled ? '取消' : '精算'], '編集 → 精算・取消の順に届く');
+      assert.equal(tracker.state.c1, !d.startSettled, 'サーバーの最終状態が月の状態と一致する');
+      assert.deepEqual(queued(), []);
+    } finally {
+      tracker.restore();
+    }
+  });
+
+  // 直接の精算・取消の送信中に再送が始まっても、同じ月の未送信の編集は送らない
+  test(`resend_during_direct_settle_skips_same_month_edit (${d.name})`, async () => {
+    const app = await bootMonth(d.startSettled);
+    pendingEdit('未送信の編集', { is_settled: d.startSettled });
+    enqueueUnrelated();
+    server.requests = [];
+    const tracker = trackServerSettled(d.startSettled);
+    try {
+      const release = hold('PATCH', isMonthPatch(!d.startSettled));
+      await app.click('#btn-settle-all');
+      await comeBack();
+      assert.deepEqual(sentWrites().filter((r) => isEditPatch(r.body) && r.query === '?id=eq.c1'), [], '同じ月の編集は送らない');
+      assert.ok(queued().includes('update_expense'), '未送信の編集はキューに残る');
+      await release();
+      await comeBack();
+
+      const edit = sentWrites().filter((r) => isEditPatch(r.body) && r.query === '?id=eq.c1');
+      assert.equal(edit.length, 1);
+      assert.equal(edit[0].body.is_settled, !d.startSettled, '成功後に整えた値で送られる');
+      assert.equal(tracker.state.c1, !d.startSettled);
+      assert.deepEqual(queued(), []);
+    } finally {
+      tracker.restore();
+    }
+  });
+}
+
+// 直す前から通る (再送を待つ間に月を切り替えても、押した月だけを精算することの確認)
+test('month_change_while_waiting_does_not_move_the_settlement', async () => {
+  const app = await bootMonth(false);
+  Queue.enqueue('unsettle_month', { ...monthKey });
+  server.requests = [];
+  const release = hold('PATCH');
+  await comeBack();
+  await app.click('#btn-settle-all');
+  await app.click('#btn-prev-month');
+  await release();
+
+  const settle = sentWrites().find((r) => r.body?.is_settled === true)!;
+  assert.equal(settle.query, `?${monthRange}&is_settled=eq.false`);
 });

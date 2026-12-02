@@ -78,6 +78,7 @@ export interface SyncQueueItem {
   action: SyncQueueAction;
   payload: any;
   timestamp: number;
+  localId?: string; // create_expense のみ: 端末内に保存した支出の id (旧データには無い)
 }
 
 export interface Household {

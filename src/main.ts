@@ -40,7 +40,7 @@ import {
   RotateCcw,
 } from 'lucide';
 
-import { CategoryType, Expense, Household, RecurringTemplate, SettlementLog, SplitType } from './types.ts';
+import { CategoryType, Expense, Household, RecurringTemplate, SettlementLog, SplitType, SyncQueueItem } from './types.ts';
 import { LocalStorageService } from './services/storage.ts';
 import { SupabaseService } from './services/supabaseService.ts';
 import { getSupabaseConfig, saveSupabaseConfig, clearSupabaseConfig } from './supabase.ts';
@@ -76,6 +76,59 @@ let showAllExpenses = true;
 let selectedTag: string | null = null;
 let isCloudSyncActive = false;
 let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+
+// 再送で作成した支出の「端末内の id → サーバーの id」。画面に端末内の id が残っている間に使う
+const sentIds = new Map<string, string>();
+// 直接送信中の支出 id。同じ支出の古い未送信分を並行して送らない
+const directWrites = new Set<string>();
+
+// 支出の編集・削除を直接送る。失敗したら false
+async function sendExpenseWrite(id: string, send: () => Promise<boolean>): Promise<boolean> {
+  directWrites.add(id);
+  try {
+    if (SyncQueueService.hasPendingWrite(id)) await SyncQueueService.whenIdle();
+    const superseded = SyncQueueService.pendingUpdateIds(id);
+    const ok = await send();
+    if (ok) superseded.forEach((itemId) => SyncQueueService.dequeue(itemId));
+    return ok;
+  } catch (e) {
+    console.warn('Online write failed', e);
+    return false;
+  } finally {
+    directWrites.delete(id);
+  }
+}
+
+// 直接送信中の月 (`世帯|年月`)。同じ月の古い未送信の精算・取消を並行して送らない
+const directMonthWrites = new Set<string>();
+
+// 精算・取消を直接送る。同じ月の未送信は、直接の送信が成功するまでキューに残す (途中で再読み込みしても失わない)。
+// 送信中の再送があれば、終わるのを待ってから送る (後から届いて巻き戻さないように)
+async function sendMonthWrite(householdId: string, yearMonth: string, send: () => Promise<boolean>): Promise<boolean> {
+  const key = `${householdId}|${yearMonth}`;
+  directMonthWrites.add(key);
+  try {
+    // 同じ月の未送信の編集も待つ (送信中の古い is_settled が、精算のあとに届かないように)
+    if (
+      SyncQueueService.monthOpIds(householdId, yearMonth).length > 0 ||
+      SyncQueueService.pendingMonthUpdateIds(householdId, yearMonth).length > 0
+    ) {
+      await SyncQueueService.whenIdle();
+    }
+    const superseded = SyncQueueService.monthOpIds(householdId, yearMonth);
+    const ok = await send();
+    if (ok) superseded.forEach((itemId) => SyncQueueService.dequeue(itemId));
+    return ok;
+  } finally {
+    directMonthWrites.delete(key);
+  }
+}
+
+// 追加を再送キューに積み、端末にも保存する
+function queueNewExpense(payload: Omit<Expense, 'id' | 'created_at'>) {
+  const item = SyncQueueService.enqueue('create_expense', payload);
+  SyncQueueService.setLocalId(item.id, LocalStorageService.addExpense(payload).id);
+}
 
 // トースト通知を表示する関数
 function showToast(message: string, type: 'success' | 'info' | 'error' = 'success') {
@@ -789,9 +842,10 @@ function attachEventListeners(
 
       if (inputExpenseId) {
         // 既存の支出を編集・更新
-        const existing = expenses.find((e) => e.id === inputExpenseId);
+        const targetId = sentIds.get(inputExpenseId) ?? inputExpenseId;
+        const existing = expenses.find((e) => e.id === inputExpenseId || e.id === targetId);
         const payload: Expense = {
-          id: inputExpenseId,
+          id: targetId,
           household_id: household.id,
           title: titleInput.value.trim().slice(0, 100),
           amount: amount,
@@ -804,21 +858,27 @@ function attachEventListeners(
           created_at: existing ? existing.created_at : new Date().toISOString(),
         };
 
-        if (isCloudSyncActive && isOnline) {
-          try {
-            await SupabaseService.updateExpense(payload);
+        const localPayload = { ...payload, id: inputExpenseId };
+        let sent = false;
+        let sendFailed = false;
+        if (SyncQueueService.updateUnsentCreate(inputExpenseId, payload)) {
+          LocalStorageService.updateExpense(localPayload);
+          expenses = LocalStorageService.getExpenses();
+        } else if (isCloudSyncActive && isOnline) {
+          sent = await sendExpenseWrite(targetId, () => SupabaseService.updateExpense(payload));
+          if (sent) {
             expenses = await SupabaseService.getExpenses();
-          } catch (e) {
-            console.warn('Online update failed, enqueuing', e);
+          } else {
+            sendFailed = true;
             SyncQueueService.enqueue('update_expense', payload);
-            LocalStorageService.updateExpense(payload);
+            LocalStorageService.updateExpense(localPayload);
             expenses = LocalStorageService.getExpenses();
           }
         } else {
           if (isCloudSyncActive) {
             SyncQueueService.enqueue('update_expense', payload);
           }
-          LocalStorageService.updateExpense(payload);
+          LocalStorageService.updateExpense(localPayload);
           expenses = LocalStorageService.getExpenses();
         }
 
@@ -828,7 +888,10 @@ function attachEventListeners(
 
         closeModal();
         renderApp();
-        showToast(`¥${amount.toLocaleString()} の支出内容を更新しました ✏️`);
+        showToast(
+          `¥${amount.toLocaleString()} の支出内容を更新しました${sendFailed ? '（未送信。後で同期します）' : ' ✏️'}`
+        );
+        if (sent) void resendPending();
       } else {
         // 新規登録
         const payload = {
@@ -843,27 +906,28 @@ function attachEventListeners(
           tags: parsedTags,
         };
 
+        let sent = false;
         if (isCloudSyncActive && isOnline) {
           try {
             const added = await SupabaseService.addExpense(payload);
             if (added) {
+              sent = true;
               expenses = await SupabaseService.getExpenses();
             } else {
-              SyncQueueService.enqueue('create_expense', payload);
-              LocalStorageService.addExpense(payload);
+              queueNewExpense(payload);
               expenses = LocalStorageService.getExpenses();
             }
           } catch (e) {
             console.warn('Online add failed, enqueuing', e);
-            SyncQueueService.enqueue('create_expense', payload);
-            LocalStorageService.addExpense(payload);
+            queueNewExpense(payload);
             expenses = LocalStorageService.getExpenses();
           }
         } else {
           if (isCloudSyncActive) {
-            SyncQueueService.enqueue('create_expense', payload);
+            queueNewExpense(payload);
+          } else {
+            LocalStorageService.addExpense(payload);
           }
-          LocalStorageService.addExpense(payload);
           expenses = LocalStorageService.getExpenses();
         }
 
@@ -875,6 +939,7 @@ function attachEventListeners(
         closeModal();
         renderApp();
         showToast(`¥${amount.toLocaleString()} の支出を記録しました 🎉`);
+        if (sent) void resendPending();
       }
     } catch (err) {
 
@@ -907,26 +972,33 @@ function attachEventListeners(
       const id = btn.dataset.deleteId;
       if (!id) return;
       if (confirm('この支出を削除しますか？')) {
-        if (isCloudSyncActive && isOnline) {
-          try {
-            await SupabaseService.deleteExpense(id);
+        const targetId = sentIds.get(id) ?? id;
+        let sent = false;
+        let sendFailed = false;
+        if (SyncQueueService.removeUnsentCreate(id)) {
+          LocalStorageService.deleteExpense(id);
+          expenses = LocalStorageService.getExpenses();
+        } else if (isCloudSyncActive && isOnline) {
+          sent = await sendExpenseWrite(targetId, () => SupabaseService.deleteExpense(targetId));
+          if (sent) {
             expenses = await SupabaseService.getExpenses();
-          } catch (e) {
-            console.warn('Online delete failed, enqueuing', e);
-            SyncQueueService.enqueue('delete_expense', { id });
+          } else {
+            sendFailed = true;
+            SyncQueueService.enqueue('delete_expense', { id: targetId });
             LocalStorageService.deleteExpense(id);
             expenses = LocalStorageService.getExpenses();
           }
         } else {
           if (isCloudSyncActive) {
-            SyncQueueService.enqueue('delete_expense', { id });
+            SyncQueueService.enqueue('delete_expense', { id: targetId });
           }
           LocalStorageService.deleteExpense(id);
           expenses = LocalStorageService.getExpenses();
         }
         selectedTag = null;
         renderApp();
-        showToast('支出を削除しました');
+        showToast(sendFailed ? '支出を削除しました（未送信。後で同期します）' : '支出を削除しました');
+        if (sent) void resendPending();
       }
     });
   });
@@ -948,36 +1020,44 @@ function attachEventListeners(
   const btnSettleAll = document.getElementById('btn-settle-all');
   btnSettleAll?.addEventListener('click', async () => {
     const action = btnSettleAll.dataset.action;
+    // 送信を待つ間に表示月が切り替わっても、押した月を対象にする
+    const yearMonth = selectedYearMonth;
 
     // 精算を取り消す場合 (未精算に戻す & その月の履歴も削除)
     if (action === 'unsettle') {
       if (isCloudSyncActive && isOnline) {
         try {
-          const success = await SupabaseService.unsettleMonth(household.id, selectedYearMonth);
+          const success = await sendMonthWrite(household.id, yearMonth, () =>
+            SupabaseService.unsettleMonth(household.id, yearMonth)
+          );
           if (!success) {
-            throw new Error(`Supabase unsettleMonth returned false for ${selectedYearMonth}`);
+            throw new Error(`Supabase unsettleMonth returned false for ${yearMonth}`);
           }
-          await SupabaseService.deleteSettlementLogByMonth(household.id, selectedYearMonth);
+          SyncQueueService.setPendingSettled(household.id, yearMonth, false);
+          await SupabaseService.deleteSettlementLogByMonth(household.id, yearMonth);
           expenses = await SupabaseService.getExpenses();
           settlementLogs = await SupabaseService.getSettlementLogs();
-          LocalStorageService.unsettleMonth(selectedYearMonth);
-          LocalStorageService.deleteSettlementLogByMonth(selectedYearMonth);
+          LocalStorageService.unsettleMonth(yearMonth);
+          LocalStorageService.deleteSettlementLogByMonth(yearMonth);
+          void resendPending();
         } catch (e) {
           console.warn('Online unsettle failed, fallback to local storage and queue', e);
-          SyncQueueService.enqueue('unsettle_month', { householdId: household.id, yearMonth: selectedYearMonth });
-          SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth: selectedYearMonth });
-          LocalStorageService.unsettleMonth(selectedYearMonth);
-          LocalStorageService.deleteSettlementLogByMonth(selectedYearMonth);
+          SyncQueueService.setPendingSettled(household.id, yearMonth, false);
+          SyncQueueService.enqueue('unsettle_month', { householdId: household.id, yearMonth });
+          SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth });
+          LocalStorageService.unsettleMonth(yearMonth);
+          LocalStorageService.deleteSettlementLogByMonth(yearMonth);
           expenses = LocalStorageService.getExpenses();
           settlementLogs = LocalStorageService.getSettlementLogs();
         }
       } else {
         if (isCloudSyncActive) {
-          SyncQueueService.enqueue('unsettle_month', { householdId: household.id, yearMonth: selectedYearMonth });
-          SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth: selectedYearMonth });
+          SyncQueueService.setPendingSettled(household.id, yearMonth, false);
+          SyncQueueService.enqueue('unsettle_month', { householdId: household.id, yearMonth });
+          SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth });
         }
-        LocalStorageService.unsettleMonth(selectedYearMonth);
-        LocalStorageService.deleteSettlementLogByMonth(selectedYearMonth);
+        LocalStorageService.unsettleMonth(yearMonth);
+        LocalStorageService.deleteSettlementLogByMonth(yearMonth);
         expenses = LocalStorageService.getExpenses();
         settlementLogs = LocalStorageService.getSettlementLogs();
       }
@@ -992,7 +1072,7 @@ function attachEventListeners(
       return;
     }
 
-    const monthlyExps = expenses.filter((e) => e.expense_date.startsWith(selectedYearMonth));
+    const monthlyExps = expenses.filter((e) => e.expense_date.startsWith(yearMonth));
     const u1TotalPaid = monthlyExps
       .filter((e) => e.paid_by_name === household.user1_name)
       .reduce((sum, e) => sum + e.amount, 0);
@@ -1002,7 +1082,7 @@ function attachEventListeners(
 
     const logData = {
       household_id: household.id,
-      year_month: selectedYearMonth,
+      year_month: yearMonth,
       settled_at: new Date().toISOString(),
       sender_name: settlementSummary.senderName || household.user2_name,
       receiver_name: settlementSummary.receiverName || household.user1_name,
@@ -1017,30 +1097,36 @@ function attachEventListeners(
 
     if (isCloudSyncActive && isOnline) {
       try {
-        const success = await SupabaseService.settleMonth(household.id, selectedYearMonth);
+        const success = await sendMonthWrite(household.id, yearMonth, () =>
+          SupabaseService.settleMonth(household.id, yearMonth)
+        );
         if (!success) {
-          throw new Error(`Supabase settleMonth returned false for ${selectedYearMonth}`);
+          throw new Error(`Supabase settleMonth returned false for ${yearMonth}`);
         }
+        SyncQueueService.setPendingSettled(household.id, yearMonth, true);
         await SupabaseService.addSettlementLog(logData);
         expenses = await SupabaseService.getExpenses();
         settlementLogs = await SupabaseService.getSettlementLogs();
-        LocalStorageService.settleMonth(selectedYearMonth);
+        LocalStorageService.settleMonth(yearMonth);
         LocalStorageService.addSettlementLog(logData);
+        void resendPending();
       } catch (e) {
         console.warn('Online settle failed, fallback to local storage and queue', e);
-        SyncQueueService.enqueue('settle_month', { householdId: household.id, yearMonth: selectedYearMonth });
+        SyncQueueService.setPendingSettled(household.id, yearMonth, true);
+        SyncQueueService.enqueue('settle_month', { householdId: household.id, yearMonth });
         SyncQueueService.enqueue('add_settlement_log', logData);
-        LocalStorageService.settleMonth(selectedYearMonth);
+        LocalStorageService.settleMonth(yearMonth);
         LocalStorageService.addSettlementLog(logData);
         expenses = LocalStorageService.getExpenses();
         settlementLogs = LocalStorageService.getSettlementLogs();
       }
     } else {
       if (isCloudSyncActive) {
-        SyncQueueService.enqueue('settle_month', { householdId: household.id, yearMonth: selectedYearMonth });
+        SyncQueueService.setPendingSettled(household.id, yearMonth, true);
+        SyncQueueService.enqueue('settle_month', { householdId: household.id, yearMonth });
         SyncQueueService.enqueue('add_settlement_log', logData);
       }
-      LocalStorageService.settleMonth(selectedYearMonth);
+      LocalStorageService.settleMonth(yearMonth);
       LocalStorageService.addSettlementLog(logData);
       expenses = LocalStorageService.getExpenses();
       settlementLogs = LocalStorageService.getSettlementLogs();
@@ -1460,13 +1546,11 @@ function attachEventListeners(
           try {
             await SupabaseService.addExpense(payload);
           } catch (e) {
-            SyncQueueService.enqueue('create_expense', payload);
-            LocalStorageService.addExpense(payload);
+            queueNewExpense(payload);
           }
+        } else if (isCloudSyncActive) {
+          queueNewExpense(payload);
         } else {
-          if (isCloudSyncActive) {
-            SyncQueueService.enqueue('create_expense', payload);
-          }
           LocalStorageService.addExpense(payload);
         }
       }
@@ -1516,13 +1600,37 @@ async function flushSyncQueue() {
   const count = SyncQueueService.getPendingCount();
   if (count === 0) return;
 
-  const result = await SyncQueueService.processQueue(async (item) => {
+  let followUp = false; // 追加の送信中に編集・削除され、続けて送るものがある
+  const execute = async (item: SyncQueueItem) => {
+    const householdId = item.payload.householdId ?? item.payload.household_id;
+    const yearMonth = item.payload.yearMonth ?? item.payload.year_month;
+    // 月の操作だけが年月を持つ
+    if (yearMonth && directMonthWrites.has(`${householdId}|${yearMonth}`)) return false;
+    // 編集は月を持たないので支出日から求める。直接送信中の月の編集は送らない (成功後に整えた値を後で送る)
+    if (item.action === 'update_expense' && directMonthWrites.has(`${householdId}|${String(item.payload.expense_date).slice(0, 7)}`)) return false;
     switch (item.action) {
-      case 'create_expense':
-        return !!(await SupabaseService.addExpense(item.payload));
+      case 'create_expense': {
+        const sentPayload = JSON.stringify(item.payload);
+        const added = await SupabaseService.addExpense(item.payload);
+        if (!added) return false;
+        if (item.localId) {
+          sentIds.set(item.localId, added.id);
+          const current = SyncQueueService.find(item.id);
+          if (!current) {
+            SyncQueueService.enqueue('delete_expense', { id: added.id });
+            followUp = true;
+          } else if (JSON.stringify(current.payload) !== sentPayload) {
+            SyncQueueService.enqueue('update_expense', { ...current.payload, id: added.id });
+            followUp = true;
+          }
+        }
+        return true;
+      }
       case 'update_expense':
+        if (directWrites.has(item.payload.id)) return false;
         return await SupabaseService.updateExpense(item.payload);
       case 'delete_expense':
+        if (directWrites.has(item.payload.id)) return false;
         return await SupabaseService.deleteExpense(item.payload.id);
       case 'settle_month':
         return await SupabaseService.settleMonth(item.payload.householdId, item.payload.yearMonth);
@@ -1539,14 +1647,34 @@ async function flushSyncQueue() {
       default:
         return true;
     }
-  });
+  };
 
-  if (result.succeeded > 0) {
+  let succeeded = 0;
+  do {
+    followUp = false;
+    succeeded += (await SyncQueueService.processQueue(execute)).succeeded;
+  } while (followUp);
+
+  if (succeeded > 0) {
     expenses = await SupabaseService.getExpenses();
     settlementLogs = await SupabaseService.getSettlementLogs();
-    showToast(`オフライン中の変更（${result.succeeded}件）をクラウド同期しました 🟢`);
+    showToast(`オフライン中の変更（${succeeded}件）をクラウド同期しました 🟢`);
   }
+  return succeeded;
 }
+
+// 画面の操作とは別に再送する。入力画面が開いている間は、入力を消さないよう再描画しない
+async function resendPending() {
+  if (!(await flushSyncQueue())) return;
+  const inputOpen = ['expense', 'settings', 'recurring'].some(
+    (name) => document.getElementById(`${name}-modal-overlay`)?.classList.contains('hidden') === false
+  );
+  if (!inputOpen) renderApp();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void resendPending();
+});
 
 // オンライン・オフラインイベントリスナー
 window.addEventListener('online', async () => {
