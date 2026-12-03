@@ -2,10 +2,11 @@ import { Expense, SyncQueueAction, SyncQueueItem } from '../types.ts';
 
 const STORAGE_KEY_SYNC_QUEUE = 'pairpay_sync_queue_v1';
 
+const MONTH_LOG_ACTIONS: SyncQueueAction[] = ['add_settlement_log', 'delete_settlement_log_by_month'];
 // 月の操作は2系統 (支出の精算状態 / 精算ログ)。同じ世帯・同じ月では、系統ごとに後の操作だけを残す
 const MONTH_OP_GROUPS: SyncQueueAction[][] = [
   ['settle_month', 'unsettle_month'],
-  ['add_settlement_log', 'delete_settlement_log_by_month'],
+  MONTH_LOG_ACTIONS,
 ];
 
 const isMonthOpOf = (item: SyncQueueItem, actions: SyncQueueAction[], householdId: string, yearMonth: string) =>
@@ -46,6 +47,9 @@ export class SyncQueueService {
     // 同じ支出の古い未送信の編集は、後の編集 (全項目を送る) や削除で不要になる
     if (action === 'update_expense' || action === 'delete_expense') {
       queue = queue.filter((i) => !(i.action === 'update_expense' && i.payload.id === payload.id));
+    }
+    if (action === 'delete_recurring') {
+      queue = queue.filter((i) => !(i.action === 'delete_recurring' && i.payload.id === payload.id));
     }
     const group = MONTH_OP_GROUPS.find((g) => g.includes(action));
     if (group) {
@@ -146,6 +150,42 @@ export class SyncQueueService {
     return this.getQueue()
       .filter((i) => isMonthOpOf(i, MONTH_OP_GROUPS.flat(), householdId, yearMonth))
       .map((i) => i.id);
+  }
+
+  /** 指定した月の、未送信の精算ログ操作 (追加・削除) の項目 id */
+  static monthLogOpIds(householdId: string, yearMonth: string): string[] {
+    return this.getQueue()
+      .filter((i) => isMonthOpOf(i, MONTH_LOG_ACTIONS, householdId, yearMonth))
+      .map((i) => i.id);
+  }
+
+  /** 指定した世帯の、未送信の精算履歴削除が積まれている年月集合 */
+  static pendingDeletedLogMonths(householdId: string): Set<string> {
+    return new Set(
+      this.getQueue()
+        .filter(
+          (i) =>
+            i.action === 'delete_settlement_log_by_month' &&
+            (i.payload.householdId ?? i.payload.household_id) === householdId
+        )
+        .map((i) => String(i.payload.yearMonth ?? i.payload.year_month))
+    );
+  }
+
+  /** 指定した固定費テンプレート id の、未送信の削除の項目 id */
+  static pendingRecurringDeleteIds(templateId: string): string[] {
+    return this.getQueue()
+      .filter((i) => i.action === 'delete_recurring' && i.payload.id === templateId)
+      .map((i) => i.id);
+  }
+
+  /** 未送信の削除が積まれている固定費テンプレート id の集合 */
+  static pendingRecurringDeleteIdSet(): Set<string> {
+    return new Set(
+      this.getQueue()
+        .filter((i) => i.action === 'delete_recurring' && typeof i.payload?.id === 'string')
+        .map((i) => i.payload.id as string)
+    );
   }
 
   /** 指定した月 (支出日が年月で始まる) の、未送信の編集の項目 id */

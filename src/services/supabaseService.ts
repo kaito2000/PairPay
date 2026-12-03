@@ -596,12 +596,13 @@ export class SupabaseService {
   // ==========================================
   // 精算履歴 (Settlement Logs)
   // ==========================================
-  static async getSettlementLogs(): Promise<SettlementLog[]> {
+  /** 取得失敗や未設定時は null、成功時は 0 件でも配列を返す */
+  static async fetchSettlementLogs(): Promise<SettlementLog[] | null> {
     const supabase = getSupabaseClient();
-    if (!supabase) return [];
+    if (!supabase) return null;
 
     const profile = await this.getCurrentProfile();
-    if (!profile || !profile.householdId) return [];
+    if (!profile || !profile.householdId) return null;
 
     try {
       const { data, error } = await supabase
@@ -610,13 +611,13 @@ export class SupabaseService {
         .eq('household_id', profile.householdId)
         .order('settled_at', { ascending: false });
 
-      if (error) {
+      if (error || !Array.isArray(data)) {
         console.warn('Failed to fetch settlement logs from Supabase (table might not exist yet)', error);
-        return [];
+        return null;
       }
 
       // 同一月は最新1件のみに集約（重複排除）
-      const list = (data || []) as SettlementLog[];
+      const list = data as SettlementLog[];
       const seen = new Set<string>();
       const unique: SettlementLog[] = [];
       for (const log of list) {
@@ -628,8 +629,12 @@ export class SupabaseService {
       return unique;
     } catch (e) {
       console.warn('Error fetching settlement logs', e);
-      return [];
+      return null;
     }
+  }
+
+  static async getSettlementLogs(): Promise<SettlementLog[]> {
+    return (await this.fetchSettlementLogs()) ?? [];
   }
 
   static async addSettlementLog(
@@ -751,12 +756,13 @@ export class SupabaseService {
   // ==========================================
   // 固定費テンプレート (Recurring Templates)
   // ==========================================
-  static async getRecurringTemplates(): Promise<RecurringTemplate[]> {
+  /** 取得失敗や未設定時は null、成功時は 0 件でも配列を返す */
+  static async fetchRecurringTemplates(): Promise<RecurringTemplate[] | null> {
     const supabase = getSupabaseClient();
-    if (!supabase) return [];
+    if (!supabase) return null;
 
     const profile = await this.getCurrentProfile();
-    if (!profile || !profile.householdId) return [];
+    if (!profile || !profile.householdId) return null;
 
     try {
       const { data, error } = await supabase
@@ -765,15 +771,19 @@ export class SupabaseService {
         .eq('household_id', profile.householdId)
         .order('day_of_month', { ascending: true });
 
-      if (error) {
+      if (error || !Array.isArray(data)) {
         console.warn('Failed to fetch recurring templates (table might not exist yet)', error);
-        return [];
+        return null;
       }
-      return (data || []) as RecurringTemplate[];
+      return data as RecurringTemplate[];
     } catch (e) {
       console.warn('Error fetching recurring templates', e);
-      return [];
+      return null;
     }
+  }
+
+  static async getRecurringTemplates(): Promise<RecurringTemplate[]> {
+    return (await this.fetchRecurringTemplates()) ?? [];
   }
 
   static async addRecurringTemplate(

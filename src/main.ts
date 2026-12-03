@@ -107,6 +107,59 @@ async function sendExpenseWrite(id: string, send: () => Promise<boolean>): Promi
 const directMonthWrites = new Set<string>();
 // 月ごとの操作の通し番号。後の操作があれば、古い操作の失敗をキューに積まない
 const monthOpSeq = new Map<string, number>();
+// 直接送信中の固定費削除 id。同じ固定費の未送信削除を並行して送らない
+const directRecurringDeletes = new Set<string>();
+// 直接送信中の精算ログ操作 (`世帯|年月`)。同じ月の未送信ログ操作を並行して送らない
+const directMonthLogWrites = new Set<string>();
+// 月ごとの精算ログ操作の通し番号。後のログ操作 (精算・取消・個別削除) があれば古い失敗を積まない
+const monthLogOpSeq = new Map<string, number>();
+
+// 固定費の削除を直接送る。成功したら同じ id の未送信削除を外す
+async function sendRecurringDelete(id: string): Promise<boolean> {
+  directRecurringDeletes.add(id);
+  try {
+    if (SyncQueueService.pendingRecurringDeleteIds(id).length > 0) await SyncQueueService.whenIdle();
+    const superseded = SyncQueueService.pendingRecurringDeleteIds(id);
+    const ok = await SupabaseService.deleteRecurringTemplate(id);
+    if (ok) superseded.forEach((itemId) => SyncQueueService.dequeue(itemId));
+    return ok;
+  } catch (e) {
+    console.warn('Online recurring delete failed', e);
+    return false;
+  } finally {
+    directRecurringDeletes.delete(id);
+  }
+}
+
+// 精算履歴の月単位削除を直接送る。成功時は精算ログ系の未送信操作のみ外す (settle_month 等は残す)
+async function sendMonthLogDelete(householdId: string, yearMonth: string): Promise<boolean> {
+  const key = `${householdId}|${yearMonth}`;
+  directMonthLogWrites.add(key);
+  try {
+    if (SyncQueueService.monthLogOpIds(householdId, yearMonth).length > 0) await SyncQueueService.whenIdle();
+    const superseded = SyncQueueService.monthLogOpIds(householdId, yearMonth);
+    const ok = await SupabaseService.deleteSettlementLogByMonth(householdId, yearMonth);
+    if (ok) superseded.forEach((itemId) => SyncQueueService.dequeue(itemId));
+    return ok;
+  } catch (e) {
+    console.warn('Online settlement log delete failed', e);
+    return false;
+  } finally {
+    directMonthLogWrites.delete(key);
+  }
+}
+
+function excludePendingDeletedLogs(logs: SettlementLog[], householdId: string): SettlementLog[] {
+  const deletedMonths = SyncQueueService.pendingDeletedLogMonths(householdId);
+  if (deletedMonths.size === 0) return logs;
+  return logs.filter((l) => !deletedMonths.has(l.year_month));
+}
+
+function excludePendingDeletedRecurring(templates: RecurringTemplate[]): RecurringTemplate[] {
+  const deletedIds = SyncQueueService.pendingRecurringDeleteIdSet();
+  if (deletedIds.size === 0) return templates;
+  return templates.filter((t) => !deletedIds.has(t.id));
+}
 
 // 精算・取消を直接送る。同じ月の未送信は、直接の送信が成功するまでキューに残す (途中で再読み込みしても失わない)。
 // 送信中の再送があれば、終わるのを待ってから送る (後から届いて巻き戻さないように)
@@ -212,20 +265,20 @@ async function loadData(): Promise<{ success: boolean; errorMsg?: string; stale?
         const cloudExpenses = await SupabaseService.getExpenses();
         if (isStale()) return { success: false, stale: true };
 
-        // 精算ログ & 固定費テンプレートのロード
-        const cloudLogs = await SupabaseService.getSettlementLogs();
+        // 精算ログ & 固定費テンプレートのロード (取得失敗時はローカルへフォールバック、成功時は0件でもクラウドを正とする)
+        const cloudLogs = await SupabaseService.fetchSettlementLogs();
         if (isStale()) return { success: false, stale: true };
 
-        const cloudRecurring = await SupabaseService.getRecurringTemplates();
+        const cloudRecurring = await SupabaseService.fetchRecurringTemplates();
         if (isStale()) return { success: false, stale: true };
 
         const nextLogs =
-          cloudLogs && cloudLogs.length > 0
-            ? cloudLogs
+          cloudLogs !== null
+            ? excludePendingDeletedLogs(cloudLogs, cloudHousehold.id)
             : LocalStorageService.getSettlementLogs();
         const nextRecurring =
-          cloudRecurring && cloudRecurring.length > 0
-            ? cloudRecurring
+          cloudRecurring !== null
+            ? excludePendingDeletedRecurring(cloudRecurring)
             : LocalStorageService.getRecurringTemplates();
 
         household = cloudHousehold;
@@ -243,11 +296,11 @@ async function loadData(): Promise<{ success: boolean; errorMsg?: string; stale?
           if (!isCloudSyncActive || syncGen !== cloudSyncGen) return;
           const updatedExpenses = await SupabaseService.getExpenses();
           if (!isCloudSyncActive || syncGen !== cloudSyncGen) return;
-          const updatedLogs = await SupabaseService.getSettlementLogs();
+          const updatedLogs = await SupabaseService.fetchSettlementLogs();
           if (!isCloudSyncActive || syncGen !== cloudSyncGen) return;
           if (updatedHousehold) household = updatedHousehold;
           expenses = updatedExpenses;
-          if (updatedLogs && updatedLogs.length > 0) settlementLogs = updatedLogs;
+          if (updatedLogs !== null) settlementLogs = excludePendingDeletedLogs(updatedLogs, household.id);
           renderApp();
         });
         return { success: true };
@@ -1072,6 +1125,9 @@ function attachEventListeners(
     const opSeq = (monthOpSeq.get(monthKey) ?? 0) + 1;
     monthOpSeq.set(monthKey, opSeq);
     const isLatestMonthOp = () => monthOpSeq.get(monthKey) === opSeq;
+    const logOpSeq = (monthLogOpSeq.get(monthKey) ?? 0) + 1;
+    monthLogOpSeq.set(monthKey, logOpSeq);
+    const isLatestMonthLogOp = () => monthLogOpSeq.get(monthKey) === logOpSeq;
 
     // 精算を取り消す場合 (未精算に戻す & その月の履歴も削除)
     if (action === 'unsettle') {
@@ -1085,11 +1141,15 @@ function attachEventListeners(
           }
           SyncQueueService.setPendingSettled(household.id, yearMonth, false);
           const logDeleted = await SupabaseService.deleteSettlementLogByMonth(household.id, yearMonth);
-          if (!logDeleted && isLatestMonthOp()) {
+          if (!logDeleted && isLatestMonthLogOp()) {
             SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth });
           }
           expenses = await SupabaseService.getExpenses();
-          settlementLogs = await SupabaseService.getSettlementLogs();
+          const fetchedLogs = await SupabaseService.fetchSettlementLogs();
+          settlementLogs =
+            fetchedLogs !== null
+              ? excludePendingDeletedLogs(fetchedLogs, household.id)
+              : settlementLogs.filter((l) => l.year_month !== yearMonth);
           LocalStorageService.unsettleMonth(yearMonth);
           LocalStorageService.deleteSettlementLogByMonth(yearMonth);
           void resendPending();
@@ -1098,12 +1158,16 @@ function attachEventListeners(
           if (isLatestMonthOp()) {
             SyncQueueService.setPendingSettled(household.id, yearMonth, false);
             SyncQueueService.enqueue('unsettle_month', { householdId: household.id, yearMonth });
+          }
+          if (isLatestMonthLogOp()) {
             SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId: household.id, yearMonth });
           }
           LocalStorageService.unsettleMonth(yearMonth);
           LocalStorageService.deleteSettlementLogByMonth(yearMonth);
           expenses = LocalStorageService.getExpenses();
-          settlementLogs = LocalStorageService.getSettlementLogs();
+          settlementLogs = isCloudSyncActive
+            ? settlementLogs.filter((l) => l.year_month !== yearMonth)
+            : LocalStorageService.getSettlementLogs();
         }
       } else {
         if (isCloudSyncActive) {
@@ -1114,7 +1178,9 @@ function attachEventListeners(
         LocalStorageService.unsettleMonth(yearMonth);
         LocalStorageService.deleteSettlementLogByMonth(yearMonth);
         expenses = LocalStorageService.getExpenses();
-        settlementLogs = LocalStorageService.getSettlementLogs();
+        settlementLogs = isCloudSyncActive
+          ? settlementLogs.filter((l) => l.year_month !== yearMonth)
+          : LocalStorageService.getSettlementLogs();
       }
       renderApp();
       showToast(`${selectedMonthLabel}の精算を取り消しました ↩️`);
@@ -1154,11 +1220,14 @@ function attachEventListeners(
         }
         SyncQueueService.setPendingSettled(household.id, yearMonth, true);
         const logSaved = await SupabaseService.addSettlementLog(logData);
-        if (!logSaved && isLatestMonthOp()) {
+        if (!logSaved && isLatestMonthLogOp()) {
           SyncQueueService.enqueue('add_settlement_log', logData);
         }
         expenses = await SupabaseService.getExpenses();
-        settlementLogs = await SupabaseService.getSettlementLogs();
+        const fetchedLogs = await SupabaseService.fetchSettlementLogs();
+        if (fetchedLogs !== null) {
+          settlementLogs = excludePendingDeletedLogs(fetchedLogs, household.id);
+        }
         LocalStorageService.settleMonth(yearMonth);
         LocalStorageService.addSettlementLog(logData);
         void resendPending();
@@ -1167,6 +1236,8 @@ function attachEventListeners(
         if (isLatestMonthOp()) {
           SyncQueueService.setPendingSettled(household.id, yearMonth, true);
           SyncQueueService.enqueue('settle_month', { householdId: household.id, yearMonth });
+        }
+        if (isLatestMonthLogOp()) {
           SyncQueueService.enqueue('add_settlement_log', logData);
         }
         LocalStorageService.settleMonth(yearMonth);
@@ -1463,10 +1534,50 @@ function attachEventListeners(
       const id = btn.dataset.deleteLogId;
       if (!id) return;
       if (confirm('この精算履歴を削除しますか？')) {
-        LocalStorageService.deleteSettlementLog(id);
-        settlementLogs = settlementLogs.filter((l) => l.id !== id);
+        const targetLog = settlementLogs.find((l) => l.id === id);
+        const householdId = targetLog?.household_id || household.id;
+        const yearMonth = targetLog?.year_month;
+        let sent = false;
+        let sendFailed = false;
+        if (isCloudSyncActive && yearMonth) {
+          const monthKey = `${householdId}|${yearMonth}`;
+          const logOpSeq = (monthLogOpSeq.get(monthKey) ?? 0) + 1;
+          monthLogOpSeq.set(monthKey, logOpSeq);
+          const isLatestMonthLogOp = () => monthLogOpSeq.get(monthKey) === logOpSeq;
+
+          if (isOnline) {
+            sent = await sendMonthLogDelete(householdId, yearMonth);
+            if (sent) {
+              const fetched = await SupabaseService.fetchSettlementLogs();
+              settlementLogs =
+                fetched !== null
+                  ? excludePendingDeletedLogs(fetched, household.id)
+                  : settlementLogs.filter((l) => l.id !== id && l.year_month !== yearMonth);
+              LocalStorageService.deleteSettlementLog(id);
+              LocalStorageService.deleteSettlementLogByMonth(yearMonth);
+            } else {
+              sendFailed = true;
+              if (isLatestMonthLogOp()) {
+                SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId, yearMonth });
+              }
+              LocalStorageService.deleteSettlementLog(id);
+              LocalStorageService.deleteSettlementLogByMonth(yearMonth);
+              settlementLogs = settlementLogs.filter((l) => l.id !== id && l.year_month !== yearMonth);
+            }
+          } else {
+            SyncQueueService.enqueue('delete_settlement_log_by_month', { householdId, yearMonth });
+            LocalStorageService.deleteSettlementLog(id);
+            LocalStorageService.deleteSettlementLogByMonth(yearMonth);
+            settlementLogs = settlementLogs.filter((l) => l.id !== id && l.year_month !== yearMonth);
+          }
+        } else {
+          LocalStorageService.deleteSettlementLog(id);
+          if (yearMonth) LocalStorageService.deleteSettlementLogByMonth(yearMonth);
+          settlementLogs = settlementLogs.filter((l) => l.id !== id);
+        }
         renderApp();
-        showToast('精算履歴を削除しました');
+        showToast(sendFailed ? '精算履歴を削除しました（未送信。後で同期します）' : '精算履歴を削除しました');
+        if (sent) void resendPending();
       }
     });
   });
@@ -1565,15 +1676,37 @@ function attachEventListeners(
       const id = btn.dataset.deleteRecurringId;
       if (!id) return;
       if (confirm('この固定費テンプレートを削除しますか？')) {
-        if (isCloudSyncActive && isOnline) {
-          await SupabaseService.deleteRecurringTemplate(id);
-          recurringTemplates = await SupabaseService.getRecurringTemplates();
+        let sent = false;
+        let sendFailed = false;
+        if (isCloudSyncActive) {
+          if (isOnline) {
+            sent = await sendRecurringDelete(id);
+            if (sent) {
+              const fetched = await SupabaseService.fetchRecurringTemplates();
+              recurringTemplates =
+                fetched !== null
+                  ? excludePendingDeletedRecurring(fetched)
+                  : recurringTemplates.filter((t) => t.id !== id);
+              LocalStorageService.deleteRecurringTemplate(id);
+            } else {
+              sendFailed = true;
+              SyncQueueService.enqueue('delete_recurring', { id });
+              LocalStorageService.deleteRecurringTemplate(id);
+              recurringTemplates = recurringTemplates.filter((t) => t.id !== id);
+            }
+          } else {
+            SyncQueueService.enqueue('delete_recurring', { id });
+            LocalStorageService.deleteRecurringTemplate(id);
+            recurringTemplates = recurringTemplates.filter((t) => t.id !== id);
+          }
+        } else {
+          LocalStorageService.deleteRecurringTemplate(id);
+          recurringTemplates = LocalStorageService.getRecurringTemplates();
         }
-        LocalStorageService.deleteRecurringTemplate(id);
-        recurringTemplates = LocalStorageService.getRecurringTemplates();
         renderApp();
-        showToast('固定費を削除しました');
+        showToast(sendFailed ? '固定費を削除しました（未送信。後で同期します）' : '固定費を削除しました');
         document.getElementById('recurring-modal-overlay')?.classList.remove('hidden');
+        if (sent) void resendPending();
       }
     });
   });
@@ -1670,6 +1803,12 @@ async function flushSyncQueue() {
     const yearMonth = item.payload.yearMonth ?? item.payload.year_month;
     // 月の操作だけが年月を持つ
     if (yearMonth && directMonthWrites.has(`${householdId}|${yearMonth}`)) return false;
+    if (
+      (item.action === 'add_settlement_log' || item.action === 'delete_settlement_log_by_month') &&
+      directMonthLogWrites.has(`${householdId}|${yearMonth}`)
+    ) {
+      return false;
+    }
     // 編集は月を持たないので支出日から求める。直接送信中の月の編集は送らない (成功後に整えた値を後で送る)
     if (item.action === 'update_expense' && directMonthWrites.has(`${householdId}|${String(item.payload.expense_date).slice(0, 7)}`)) return false;
     switch (item.action) {
@@ -1707,6 +1846,7 @@ async function flushSyncQueue() {
       case 'save_recurring':
         return !!(await SupabaseService.addRecurringTemplate(item.payload));
       case 'delete_recurring':
+        if (directRecurringDeletes.has(item.payload.id)) return false;
         return await SupabaseService.deleteRecurringTemplate(item.payload.id);
       default:
         return true;
@@ -1721,7 +1861,14 @@ async function flushSyncQueue() {
 
   if (succeeded > 0) {
     expenses = await SupabaseService.getExpenses();
-    settlementLogs = await SupabaseService.getSettlementLogs();
+    const refetchedLogs = await SupabaseService.fetchSettlementLogs();
+    if (refetchedLogs !== null) {
+      settlementLogs = excludePendingDeletedLogs(refetchedLogs, household.id);
+    }
+    const refetchedRecurring = await SupabaseService.fetchRecurringTemplates();
+    if (refetchedRecurring !== null) {
+      recurringTemplates = excludePendingDeletedRecurring(refetchedRecurring);
+    }
     showToast(`オフライン中の変更（${succeeded}件）をクラウド同期しました 🟢`);
   }
   return succeeded;

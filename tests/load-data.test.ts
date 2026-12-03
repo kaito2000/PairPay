@@ -42,12 +42,25 @@ test('load_cloud_zero_expenses', async () => {
   assert.deepEqual(stored(KEYS.expenses), [localExpense]);
 });
 
-test('load_empty_cloud_lists_fall_back_to_local', async () => {
+test('load_empty_cloud_lists_do_not_fall_back_to_local', async () => {
   useCloud();
   localStorage.setItem(KEYS.logs, JSON.stringify([{ id: 'local-log', year_month: MONTH, amount: 1, total_amount: 2 }]));
   localStorage.setItem(KEYS.recurring, JSON.stringify([
     { id: 'local-rec', title: '家賃', amount: 1, category: 'utility', paid_by_name: '夫', split_type: 'ratio', day_of_month: 1 },
   ]));
+  const app = await boot();
+  assert.deepEqual(app.values('data-delete-log-id'), []);
+  assert.deepEqual(app.values('data-delete-recurring-id'), []);
+});
+
+test('load_failed_cloud_lists_fall_back_to_local', async () => {
+  useCloud();
+  localStorage.setItem(KEYS.logs, JSON.stringify([{ id: 'local-log', year_month: MONTH, amount: 1, total_amount: 2 }]));
+  localStorage.setItem(KEYS.recurring, JSON.stringify([
+    { id: 'local-rec', title: '家賃', amount: 1, category: 'utility', paid_by_name: '夫', split_type: 'ratio', day_of_month: 1 },
+  ]));
+  server.fail = (call) =>
+    call === 'GET settlement_logs' || call === 'GET recurring_templates' ? 500 : undefined;
   const app = await boot();
   assert.deepEqual(app.values('data-delete-log-id'), ['local-log']);
   assert.deepEqual(app.values('data-delete-recurring-id'), ['local-rec']);
@@ -225,18 +238,20 @@ test('realtime_change_reloads_expenses_household_and_logs', async () => {
   await notify();
   assert.deepEqual(app.shownIds(), ['c2']);
   assert.match(app.html(), /パパ/);
-  assert.deepEqual(app.values('data-delete-log-id'), ['log1'], '精算履歴が0件なら直前の値を残す');
+  assert.deepEqual(app.values('data-delete-log-id'), [], 'クラウドが0件を返したら精算履歴も空になる');
 
   server.logs = [{ id: 'log2', year_month: MONTH, amount: 3, total_amount: 4 }];
   await notify();
   assert.deepEqual(app.values('data-delete-log-id'), ['log2']);
 
-  // 世帯の取得に失敗したら直前の世帯を残す
+  // 精算履歴と世帯の取得に失敗したら直前の値を残す
   server.household = { ...HOUSEHOLD, user1_name: '取得されない名前' };
-  server.fail = (call) => (call === 'GET households' ? 500 : undefined);
+  server.logs = [];
+  server.fail = (call) => (call === 'GET households' || call === 'GET settlement_logs' ? 500 : undefined);
   await notify();
   assert.match(app.html(), /パパ/);
   assert.doesNotMatch(app.html(), /取得されない名前/);
+  assert.deepEqual(app.values('data-delete-log-id'), ['log2']);
 });
 
 test('load_unaffiliated_user_creates_household', async () => {

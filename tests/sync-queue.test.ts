@@ -117,3 +117,32 @@ test('wrong_shape_queue_throws', async () => {
     assert.equal(localStorage.getItem(KEYS.queue), value);
   }
 });
+
+test('duplicate_delete_recurring_is_deduplicated', () => {
+  Queue.enqueue('delete_recurring', { id: 'r1' });
+  Queue.enqueue('delete_recurring', { id: 'r2' });
+  Queue.enqueue('delete_recurring', { id: 'r1' });
+  assert.deepEqual(
+    Queue.getQueue().map((i) => [i.action, i.payload.id]),
+    [['delete_recurring', 'r2'], ['delete_recurring', 'r1']]
+  );
+});
+
+test('monthLogOpIds_only_matches_log_actions', () => {
+  Queue.enqueue('settle_month', { householdId: 'h1', yearMonth: '2026-11' });
+  Queue.enqueue('add_settlement_log', { household_id: 'h1', year_month: '2026-11' });
+  Queue.enqueue('unsettle_month', { householdId: 'h1', yearMonth: '2026-10' });
+  Queue.enqueue('delete_settlement_log_by_month', { householdId: 'h1', yearMonth: '2026-10' });
+  Queue.enqueue('add_settlement_log', { household_id: 'h2', year_month: '2026-11' });
+
+  const h1NovIds = (Queue as any).monthLogOpIds('h1', '2026-11');
+  const h1OctIds = (Queue as any).monthLogOpIds('h1', '2026-10');
+  assert.deepEqual(
+    h1NovIds.map((id: string) => Queue.find(id)?.action),
+    ['add_settlement_log']
+  );
+  assert.deepEqual(
+    h1OctIds.map((id: string) => Queue.find(id)?.action),
+    ['delete_settlement_log_by_month']
+  );
+});
