@@ -161,6 +161,12 @@ function excludePendingDeletedRecurring(templates: RecurringTemplate[]): Recurri
   return templates.filter((t) => !deletedIds.has(t.id));
 }
 
+const isLocalOnlyRecurringId = (id: string): boolean =>
+  id.startsWith('rec-') || id.startsWith('local-') || id.startsWith('sample-');
+
+const isLocalOnlyHouseholdId = (householdId: string): boolean =>
+  !householdId || householdId.startsWith('local-');
+
 // 精算・取消を直接送る。同じ月の未送信は、直接の送信が成功するまでキューに残す (途中で再読み込みしても失わない)。
 // 送信中の再送があれば、終わるのを待ってから送る (後から届いて巻き戻さないように)
 async function sendMonthWrite(householdId: string, yearMonth: string, send: () => Promise<boolean>): Promise<boolean> {
@@ -1537,9 +1543,10 @@ function attachEventListeners(
         const targetLog = settlementLogs.find((l) => l.id === id);
         const householdId = targetLog?.household_id || household.id;
         const yearMonth = targetLog?.year_month;
+        const isLocalLog = isLocalOnlyHouseholdId(householdId) || id.startsWith('local-');
         let sent = false;
         let sendFailed = false;
-        if (isCloudSyncActive && yearMonth) {
+        if (isCloudSyncActive && yearMonth && !isLocalLog) {
           const monthKey = `${householdId}|${yearMonth}`;
           const logOpSeq = (monthLogOpSeq.get(monthKey) ?? 0) + 1;
           monthLogOpSeq.set(monthKey, logOpSeq);
@@ -1573,7 +1580,7 @@ function attachEventListeners(
         } else {
           LocalStorageService.deleteSettlementLog(id);
           if (yearMonth) LocalStorageService.deleteSettlementLogByMonth(yearMonth);
-          settlementLogs = settlementLogs.filter((l) => l.id !== id);
+          settlementLogs = settlementLogs.filter((l) => l.id !== id && (!yearMonth || l.year_month !== yearMonth));
         }
         renderApp();
         showToast(sendFailed ? '精算履歴を削除しました（未送信。後で同期します）' : '精算履歴を削除しました');
@@ -1651,7 +1658,11 @@ function attachEventListeners(
       try {
         const added = await SupabaseService.addRecurringTemplate(newTemplate);
         if (added) {
-          recurringTemplates = await SupabaseService.getRecurringTemplates();
+          const fetched = await SupabaseService.fetchRecurringTemplates();
+          recurringTemplates =
+            fetched !== null
+              ? excludePendingDeletedRecurring(fetched)
+              : excludePendingDeletedRecurring([...recurringTemplates, added]);
         } else {
           LocalStorageService.addRecurringTemplate(newTemplate);
           recurringTemplates = LocalStorageService.getRecurringTemplates();
@@ -1678,7 +1689,7 @@ function attachEventListeners(
       if (confirm('この固定費テンプレートを削除しますか？')) {
         let sent = false;
         let sendFailed = false;
-        if (isCloudSyncActive) {
+        if (isCloudSyncActive && !isLocalOnlyRecurringId(id)) {
           if (isOnline) {
             sent = await sendRecurringDelete(id);
             if (sent) {
@@ -1701,7 +1712,9 @@ function attachEventListeners(
           }
         } else {
           LocalStorageService.deleteRecurringTemplate(id);
-          recurringTemplates = LocalStorageService.getRecurringTemplates();
+          recurringTemplates = isCloudSyncActive
+            ? recurringTemplates.filter((t) => t.id !== id)
+            : LocalStorageService.getRecurringTemplates();
         }
         renderApp();
         showToast(sendFailed ? '固定費を削除しました（未送信。後で同期します）' : '固定費を削除しました');
@@ -1842,10 +1855,18 @@ async function flushSyncQueue() {
       case 'add_settlement_log':
         return !!(await SupabaseService.addSettlementLog(item.payload));
       case 'delete_settlement_log_by_month':
+        if (isLocalOnlyHouseholdId(item.payload.householdId)) {
+          SyncQueueService.dequeue(item.id);
+          return false;
+        }
         return await SupabaseService.deleteSettlementLogByMonth(item.payload.householdId, item.payload.yearMonth);
       case 'save_recurring':
         return !!(await SupabaseService.addRecurringTemplate(item.payload));
       case 'delete_recurring':
+        if (isLocalOnlyRecurringId(item.payload.id)) {
+          SyncQueueService.dequeue(item.id);
+          return false;
+        }
         if (directRecurringDeletes.has(item.payload.id)) return false;
         return await SupabaseService.deleteRecurringTemplate(item.payload.id);
       default:

@@ -743,6 +743,10 @@ export class SupabaseService {
         .eq('year_month', yearMonth);
 
       if (error) {
+        if (error.code === '22P02') {
+          console.warn('Invalid UUID for deleteSettlementLogByMonth, treating as already absent', error);
+          return true;
+        }
         console.warn('Failed to delete settlement log by month from Supabase', error);
         return false;
       }
@@ -824,6 +828,10 @@ export class SupabaseService {
 
     try {
       const { error } = await supabase.from('recurring_templates').delete().eq('id', id);
+      if (error?.code === '22P02') {
+        console.warn('Invalid UUID for deleteRecurringTemplate, treating as already absent', error);
+        return true;
+      }
       return !error;
     } catch (e) {
       console.warn('Error deleting recurring template', e);

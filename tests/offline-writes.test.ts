@@ -1706,3 +1706,174 @@ test('stale_settle_log_failure_after_log_delete_does_not_overwrite_delete', asyn
   assert.deepEqual(queued(), ['delete_settlement_log_by_month']);
 });
 
+test('adding_recurring_online_keeps_pending_deleted_recurring_hidden', async () => {
+  enableStatefulDeletes();
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const res = await real(input, init);
+    if (res.ok && init?.method === 'POST') {
+      const url = new URL(typeof input === 'string' ? input : (input.url ?? input.href));
+      if (url.pathname.replace('/rest/v1/', '') === 'recurring_templates') {
+        const created = await res.clone().json();
+        server.recurring.push(created);
+      }
+    }
+    return res;
+  }) as typeof fetch;
+
+  const r2 = { ...template, id: 'r2', title: 'ネット' };
+  server.recurring = [template, r2];
+  const app = await boot();
+
+  // 1. 固定費削除が 500 で失敗し、delete_recurring がキューに残る
+  server.fail = (call) => (call === 'DELETE recurring_templates' ? 500 : undefined);
+  await app.click('[data-delete-recurring-id="r1"]');
+  assert.deepEqual(queued(), ['delete_recurring']);
+  assert.deepEqual(app.values('data-delete-recurring-id'), ['r2']);
+
+  // 2. 別の固定費をオンラインで追加しても、再取得時に削除済みの r1 が復活しない
+  app.$('#recurring-title').value = '保険';
+  app.$('#recurring-amount').value = '2000';
+  await app.submit('#form-add-recurring');
+  const idsAfterAdd = app.values('data-delete-recurring-id');
+  assert.equal(idsAfterAdd.length, 2);
+  assert.ok(!idsAfterAdd.includes('r1'), `r1 が復活した: ${idsAfterAdd.join(',')}`);
+  assert.equal(idsAfterAdd[0], 'r2');
+
+  // 3. 追加後の再取得 (GET recurring_templates) が失敗しても、一覧を維持しつつ r1 を復活させない
+  server.fail = (call) =>
+    call === 'DELETE recurring_templates' || call === 'GET recurring_templates' ? 500 : undefined;
+  app.$('#recurring-title').value = 'ジム';
+  app.$('#recurring-amount').value = '8000';
+  await app.submit('#form-add-recurring');
+  const idsAfterSecondAdd = app.values('data-delete-recurring-id');
+  assert.equal(idsAfterSecondAdd.length, 3);
+  assert.ok(!idsAfterSecondAdd.includes('r1'));
+  assert.equal(idsAfterSecondAdd[0], 'r2');
+});
+
+test('deleting_local_only_recurring_id_does_not_send_or_queue', async () => {
+  const addRecurring = async (app: App, title: string) => {
+    app.$('#recurring-title').value = title;
+    app.$('#recurring-amount').value = '1500';
+    await app.submit('#form-add-recurring');
+  };
+
+  // (a) オフラインで追加した端末内 id (rec-...) をオフライン削除してもキューに積まない
+  const app1 = await bootOffline();
+  await addRecurring(app1, 'オフライン固定費');
+  const offlineId = stored(KEYS.recurring)[0].id as string;
+  assert.match(offlineId, /^rec-/);
+  await app1.click(`[data-delete-recurring-id="${offlineId}"]`);
+  assert.deepEqual(server.calls, []);
+  assert.deepEqual(queued(), []);
+  assert.deepEqual(app1.values('data-delete-recurring-id'), []);
+  assert.deepEqual(stored(KEYS.recurring), []);
+
+  // (b) オフライン追加後にオンライン復帰して削除しても DELETE を送らずキューも積まない
+  reset();
+  useCloud();
+  server.recurring = [template];
+  const app2 = await boot();
+  await app2.setOnline(false);
+  await addRecurring(app2, '未同期ローカル固定費');
+  const localRecId = stored(KEYS.recurring).find((t: any) => t.title === '未同期ローカル固定費').id as string;
+  await app2.setOnline(true);
+  server.requests = [];
+  app2.toasts.length = 0;
+  await app2.click(`[data-delete-recurring-id="${localRecId}"]`);
+  assert.deepEqual(sentWrites(), []);
+  assert.deepEqual(queued(), []);
+  assert.ok(!app2.toasts.some((t) => t.includes('未送信')), app2.toasts.join());
+
+  // (c) GET recurring_templates 失敗でローカルサンプル (rec-1, rec-2) へフォールバック中の削除
+  reset();
+  useCloud();
+  localStorage.removeItem(KEYS.recurring);
+  server.fail = (call) => (call === 'GET recurring_templates' ? 500 : undefined);
+  const app3 = await boot();
+  assert.deepEqual(app3.values('data-delete-recurring-id'), ['rec-1', 'rec-2']);
+  server.fail = () => undefined;
+  server.requests = [];
+  await app3.click('[data-delete-recurring-id="rec-1"]');
+  assert.deepEqual(sentWrites(), []);
+  assert.deepEqual(queued(), []);
+  assert.deepEqual(app3.values('data-delete-recurring-id'), ['rec-2']);
+
+  // (d) キューに既存の rec-... 削除が残っていても再送時・起動時に送信せず破棄する
+  reset();
+  useCloud();
+  Queue.enqueue('delete_recurring', { id: 'rec-stale' });
+  const app4 = await boot();
+  assert.ok(!server.calls.includes('DELETE recurring_templates'));
+  assert.deepEqual(queued(), []);
+  assert.ok(!app4.toasts.some((t) => t.includes('クラウド同期しました')), app4.toasts.join());
+
+  // (e) PostgreSQL の uuid 構文エラー (22P02) が返った場合は永久再送せずキューから外す
+  reset();
+  useCloud();
+  Queue.enqueue('delete_recurring', { id: 'legacy-non-uuid' });
+  server.customResponse = (call) =>
+    call === 'DELETE recurring_templates'
+      ? new Response(JSON.stringify({ code: '22P02', message: 'invalid input syntax for type uuid' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      : undefined;
+  await boot();
+  assert.ok(server.calls.includes('DELETE recurring_templates'));
+  assert.deepEqual(queued(), []);
+});
+
+test('deleting_local_only_settlement_log_does_not_send_or_queue', async () => {
+  // (a) GET settlement_logs 失敗でローカル履歴へフォールバック中の削除 (オンライン・オフライン両方)
+  localStorage.setItem(
+    KEYS.logs,
+    JSON.stringify([
+      { id: 'log-local-1', household_id: 'local-household-1', year_month: MONTH, amount: 100, total_amount: 200 },
+      { id: 'local-log-legacy', year_month: '2026-10', amount: 50, total_amount: 100 },
+    ])
+  );
+  server.fail = (call) => (call === 'GET settlement_logs' ? 500 : undefined);
+  const app = await boot();
+  assert.deepEqual(app.values('data-delete-log-id'), ['log-local-1', 'local-log-legacy']);
+
+  server.fail = () => undefined;
+  server.requests = [];
+  await app.click('[data-delete-log-id="log-local-1"]');
+  assert.deepEqual(sentWrites(), []);
+  assert.deepEqual(queued(), []);
+  assert.deepEqual(app.values('data-delete-log-id'), ['local-log-legacy']);
+
+  await app.setOnline(false);
+  await app.click('[data-delete-log-id="local-log-legacy"]');
+  assert.deepEqual(sentWrites(), []);
+  assert.deepEqual(queued(), []);
+  assert.deepEqual(app.values('data-delete-log-id'), []);
+  assert.deepEqual(stored(KEYS.logs), []);
+
+  // (b) キューに既存の local-household-... ログ削除が残っていても送信せず破棄する
+  reset();
+  useCloud();
+  Queue.enqueue('delete_settlement_log_by_month', { householdId: 'local-household-1', yearMonth: MONTH });
+  const app2 = await boot();
+  assert.ok(!server.calls.includes('DELETE settlement_logs'));
+  assert.deepEqual(queued(), []);
+  assert.ok(!app2.toasts.some((t) => t.includes('クラウド同期しました')), app2.toasts.join());
+
+  // (c) PostgreSQL の uuid 構文エラー (22P02) が返った場合は永久再送せずキューから外す
+  reset();
+  useCloud();
+  Queue.enqueue('delete_settlement_log_by_month', { householdId: 'legacy-non-uuid', yearMonth: MONTH });
+  server.customResponse = (call) =>
+    call === 'DELETE settlement_logs'
+      ? new Response(JSON.stringify({ code: '22P02', message: 'invalid input syntax for type uuid' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      : undefined;
+  await boot();
+  assert.ok(server.calls.includes('DELETE settlement_logs'));
+  assert.deepEqual(queued(), []);
+});
+
